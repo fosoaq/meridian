@@ -9,7 +9,7 @@ mod scan;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use meridian_core::{Arrow, Camera, MapStore, Options, Shape, View, color, draw_arrow, render};
+use meridian_core::{Arrow, Camera, MapStore, Options, Shape, View, color, draw_arrow, map_layout, mini_side, render};
 use mod_api::{
     ClientHost, ClientTickPostEvent, Flow, GuiRenderPostEvent, Hooks, Identifier, KeyRegistration,
     RenderFramePostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
@@ -21,9 +21,10 @@ const KEY_MAP: &str = "map";
 const KEY_ZOOM_IN: &str = "zoom_in";
 const KEY_ZOOM_OUT: &str = "zoom_out";
 const MINI_TEX: &str = "meridian:minimap";
-const MAP_TEX: &str = "meridian:map";
 /// The longest side the game allows a dynamic texture.
 const MAX_SIDE: usize = 1024;
+/// What a mod's dynamic textures may hold in all (4 MiB of RGBA), in texels, with a margin.
+const TEXEL_BUDGET: usize = 1_000_000;
 
 /// Pixels per block of the minimap, by zoom step.
 const MINI_SCALES: [f64; 6] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0];
@@ -85,8 +86,15 @@ struct State {
     mini_step: usize,
     mini: Texture,
     mini_drawn: Drawn,
-    map: Texture,
+    /// The big map's picture, cut into vertical strips: one texture each.
+    map: Vec<Texture>,
+    /// Each strip's first texel column and width.
+    map_strips: Vec<(usize, usize)>,
+    /// The picture's size in texels.
+    map_picture: (usize, usize),
     map_drawn: Drawn,
+    /// The size of the game's GUI in GUI pixels, as the last HUD frame saw it.
+    gui_size: (f32, f32),
     camera: Camera,
     map_open: bool,
     map_size: (f32, f32),
@@ -94,8 +102,6 @@ struct State {
     last_frame: Instant,
     dragging: bool,
     close: bool,
-    /// How many GUI pixels one texel of the big map's texture spans.
-    map_texel: usize,
 }
 
 impl Default for State {
@@ -110,7 +116,10 @@ impl Default for State {
             mini_step: 2,
             mini: Texture::default(),
             mini_drawn: Drawn::default(),
-            map: Texture::default(),
+            map: Vec::new(),
+            map_strips: Vec::new(),
+            map_picture: (0, 0),
+            gui_size: (854.0, 480.0),
             map_drawn: Drawn::default(),
             camera: Camera::new(0.0, 0.0),
             map_open: false,
@@ -119,7 +128,6 @@ impl Default for State {
             last_frame: Instant::now(),
             dragging: false,
             close: false,
-            map_texel: 1,
         }
     }
 }
@@ -127,11 +135,6 @@ impl Default for State {
 #[derive(Default)]
 pub struct Meridian {
     state: Mutex<State>,
-}
-
-/// The minimap's side in GUI pixels, by the Size setting.
-fn mini_side(choice: u32) -> usize {
-    [72, 96, 128, 160][(choice as usize).min(3)]
 }
 
 fn quantise(v: f64) -> i64 {
@@ -223,7 +226,7 @@ impl Hooks for Meridian {
         let rotate = host.setting_bool(setting::ROTATE).unwrap_or(true);
         let circle = host.setting_bool(setting::CIRCLE).unwrap_or(false);
         let smooth = host.setting_bool(setting::SMOOTH).unwrap_or(false);
-        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1));
+        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1), gui, st.gui_size, MAX_SIDE);
         let px = (side * gui).min(MAX_SIDE);
         let (x, z, yaw) = st.player;
 
@@ -276,8 +279,9 @@ impl Hooks for Meridian {
         // the big map, only while its screen is open
         if st.map_open {
             let (sw, sh) = st.map_size;
-            let texel = (sw.max(sh) as usize * gui).div_ceil(MAX_SIDE).max(1); // physical pixels per texel
-            let (tw, th) = (((sw as usize * gui) / texel).max(1), ((sh as usize * gui) / texel).max(1));
+            // what the minimap's texture takes of the budget stays; the map gets the rest
+            let room = TEXEL_BUDGET.saturating_sub(px * px);
+            let (texel, (tw, th), strips) = map_layout(sw, sh, gui, room, MAX_SIDE);
             let (size_w, size_h) = (sw as f64, sh as f64);
             let player = (x, z);
             let moved = st.camera.tick(dt, player, (size_w, size_h));
@@ -296,7 +300,7 @@ impl Hooks for Meridian {
                 valid: true,
             };
             let _ = moved;
-            if sig != st.map_drawn || !st.map.made {
+            if sig != st.map_drawn || st.map.is_empty() {
                 let opts = Options { unknown: color::pack(14, 14, 18, 255), ..Options::default() };
                 let mut pixels = vec![0u32; tw * th];
                 if let Some(store) = st.stores.get(&st.dimension) {
@@ -317,21 +321,29 @@ impl Hooks for Meridian {
                     },
                 );
                 let State { map, .. } = &mut *st;
-                map.upload(host, MAP_TEX, tw, th, &pixels);
+                map.resize_with(strips.len(), Texture::default);
+                for (i, &(x0, w)) in strips.iter().enumerate() {
+                    let strip: Vec<u32> =
+                        (0..th).flat_map(|y| pixels[y * tw + x0..y * tw + x0 + w].iter().copied()).collect();
+                    map[i].upload(host, &format!("meridian:map{i}"), w, th, &strip);
+                }
+                st.map_strips = strips;
+                st.map_picture = (tw, th);
                 st.map_drawn = sig;
-                st.map_texel = texel;
             }
         }
     }
 
     fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        let Ok(st) = self.state.try_lock() else { return };
+        let Ok(mut st) = self.state.try_lock() else { return };
+        let [gw, gh] = event.batch.size();
+        st.gui_size = (gw, gh);
         if !st.in_world || !st.mini.made || event.gui_hidden || host.mod_screen().is_some() {
             return;
         }
-        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1)) as f32;
-        let [sw, _] = event.batch.size();
-        let (x, y) = (sw - side - 6.0, 6.0);
+        let gui = host.gui_scale().unwrap_or(2).max(1) as usize;
+        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1), gui, st.gui_size, MAX_SIDE) as f32;
+        let (x, y) = (gw - side - 6.0, 6.0);
         let (tw, th) = st.mini.size;
         event.batch.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
         event.batch.sprite(MINI_TEX, [0.0, 0.0, tw as f32, th as f32], [x, y, side, side], None);
@@ -345,9 +357,19 @@ impl Hooks for Meridian {
         let [w, h] = event.draw.size();
         st.map_size = (w, h);
         st.mouse = (event.screen.mouse[0], event.screen.mouse[1]);
-        if st.map.made {
-            let (tw, th) = st.map.size;
-            event.draw.sprite(MAP_TEX, [0.0, 0.0, tw as f32, th as f32], [0.0, 0.0, w, h], None);
+        let (tw, th) = st.map_picture;
+        if !st.map.is_empty() && st.map.iter().all(|t| t.made) {
+            // the strips side by side, stretched to the screen
+            let kx = w / tw.max(1) as f32;
+            for (i, &(x0, sw)) in st.map_strips.iter().enumerate() {
+                let name = format!("meridian:map{i}");
+                event.draw.sprite(
+                    &name,
+                    [0.0, 0.0, sw as f32, th as f32],
+                    [x0 as f32 * kx, 0.0, sw as f32 * kx, h],
+                    None,
+                );
+            }
         } else {
             event.draw.fill([0.0, 0.0, w, h], 0xFF0E0E12);
         }

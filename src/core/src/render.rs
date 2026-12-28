@@ -63,6 +63,62 @@ impl Window {
     }
 }
 
+/// Under this many pixels per block the picture is filtered between tile levels.
+const SMOOTH_BELOW: f64 = 0.95;
+
+/// One bilinear read of tile `level` at the block position `(wx, wz)`: the four nearest pixels, weighted, as
+/// premultiplied `[r, g, b, a]` sums (unknown pixels weigh nothing, so they never darken the edge of the known map).
+fn bilinear(store: &MapStore, window: &Window, level: usize, wx: f64, wz: f64) -> [f32; 4] {
+    let blocks = (1u32 << level) as f64;
+    let (u, v) = (wx / blocks - 0.5, wz / blocks - 0.5);
+    let (x0, z0) = (u.floor() as i32, v.floor() as i32);
+    let (fx, fz) = ((u - x0 as f64) as f32, (v - z0 as f64) as f32);
+    let side = (CHUNK as usize) >> level;
+    let mut acc = [0.0f32; 4];
+    for (dz, wz_) in [(0, 1.0 - fz), (1, fz)] {
+        for (dx, wx_) in [(0, 1.0 - fx), (1, fx)] {
+            let (mx, mz) = (x0 + dx, z0 + dz);
+            let slot = window.slot(mx.div_euclid(side as i32), mz.div_euclid(side as i32));
+            if slot == NONE {
+                continue;
+            }
+            let c = store.tile(slot).pixels(level)
+                [mz.rem_euclid(side as i32) as usize * side + mx.rem_euclid(side as i32) as usize];
+            let a = color::alpha(c) as f32;
+            if a == 0.0 {
+                continue;
+            }
+            let w = wx_ * wz_ * a;
+            let [r, g, b] = color::rgb(c);
+            acc[0] += r as f32 * w;
+            acc[1] += g as f32 * w;
+            acc[2] += b as f32 * w;
+            acc[3] += w;
+        }
+    }
+    acc
+}
+
+/// A pixel that covers `blocks_per_pixel` blocks: bilinear on the two tile levels around it, mixed by how far it
+/// lies between them (trilinear), so the map zooms out smoothly with no shimmer and no jumps at the level changes.
+fn smooth_sample(store: &MapStore, window: &Window, blocks_per_pixel: f64, wx: f64, wz: f64, unknown: Rgba) -> Rgba {
+    let top = crate::store::LEVELS - 1;
+    let l = blocks_per_pixel.max(1.0).log2().min(top as f64);
+    let (lo, t) = (l.floor() as usize, (l - l.floor()) as f32);
+    let mut acc = bilinear(store, window, lo, wx, wz);
+    if t > 0.0 && lo < top {
+        let hi = bilinear(store, window, lo + 1, wx, wz);
+        for i in 0..4 {
+            acc[i] = acc[i] * (1.0 - t) + hi[i] * t;
+        }
+    }
+    if acc[3] < 0.5 {
+        return unknown;
+    }
+    let (r, g, b) = (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]);
+    color::pack(r.round() as u8, g.round() as u8, b.round() as u8, acc[3].round().min(255.0) as u8)
+}
+
 /// Draws `store` as `view` sees it into `out` (`w * h` pixels, row by row from the top left).
 pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options, out: &mut [Rgba]) {
     assert_eq!(out.len(), w * h);
@@ -73,7 +129,15 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
     let level = view.level();
     let side = (CHUNK as usize) >> level;
     let (row_step, col_step) = view.steps();
-    if opts.shape == Shape::Square && !opts.supersample && row_step.1.abs() < 1e-12 && col_step.0.abs() < 1e-12 {
+    // zoomed out, a pixel covers several blocks: nearest sampling would pick one of them and shimmer, so blend
+    // between two tile levels instead; zoomed in, every block stays a crisp square
+    let smooth = view.scale < SMOOTH_BELOW;
+    if !smooth
+        && opts.shape == Shape::Square
+        && !opts.supersample
+        && row_step.1.abs() < 1e-12
+        && col_step.0.abs() < 1e-12
+    {
         render_axis_aligned(store, view, &window, level, w, h, opts, out);
         return;
     }
@@ -84,6 +148,9 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
         if opts.supersample { &[(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] } else { &[(0.5, 0.5)] };
 
     let sample = |wx: f64, wz: f64| -> Rgba {
+        if smooth {
+            return smooth_sample(store, &window, 1.0 / view.scale, wx, wz, opts.unknown);
+        }
         let (ix, iz) = (wx.floor() as i32, wz.floor() as i32);
         let (cx, cz) = (ix.div_euclid(CHUNK), iz.div_euclid(CHUNK));
         let slot = window.slot(cx, cz);
@@ -289,7 +356,7 @@ mod tests {
     fn the_axis_aligned_path_draws_what_the_general_path_does() {
         let mut s = two();
         s.set_chunk(0, 1, &solid(pack(0, 255, 0, 255)));
-        for scale in [0.125, 0.5, 1.0, 3.0, 7.0] {
+        for scale in [1.0, 3.0, 7.0] {
             let v = View::north_up(13.3, 9.7, scale);
             let (mut fast, mut general) = (vec![0; 50 * 37], vec![0; 50 * 37]);
             render(&s, &v, 50, 37, &Options::default(), &mut fast);
@@ -302,6 +369,37 @@ mod tests {
             };
             for i in (0..fast.len()).filter(|&i| inside(i)) {
                 assert_eq!(fast[i], general[i], "scale {scale} pixel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_out_blends_the_levels_without_inventing_colours() {
+        let mut s = MapStore::new();
+        // a checkerboard of two greens, one block each: far out it must read as their mean, whatever the phase
+        let cols: Vec<Column> = (0..256)
+            .map(|i| {
+                let on = (i % 16 + i / 16) % 2 == 0;
+                Column {
+                    height: 64,
+                    color: if on { pack(40, 120, 40, 255) } else { pack(80, 160, 80, 255) },
+                    water: false,
+                }
+            })
+            .collect();
+        s.set_chunk(0, 0, &cols);
+        let spread = |out: &[Rgba]| {
+            let g: Vec<u8> = out.iter().map(|&p| color::rgb(p)[1]).collect();
+            g.iter().max().unwrap() - g.iter().min().unwrap()
+        };
+        for scale in [0.5, 0.3, 0.2] {
+            for shift in [0.0, 0.37, 1.1] {
+                let mut out = vec![0; 8 * 8];
+                render(&s, &View::north_up(8.0 + shift, 8.0, scale), 8, 8, &Options::default(), &mut out);
+                // the middle of the picture, away from the edge of the known map
+                let middle: Vec<Rgba> = [3, 4].iter().flat_map(|&y| [3, 4].map(|x| out[y * 8 + x])).collect();
+                assert!(middle.iter().all(|&p| color::alpha(p) == 255), "scale {scale}");
+                assert!(spread(&middle) <= 2, "scale {scale} shift {shift}: spread {}", spread(&middle));
             }
         }
     }

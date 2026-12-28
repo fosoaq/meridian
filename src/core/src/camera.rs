@@ -3,13 +3,32 @@
 
 use crate::view::View;
 
-/// Pixels per block the wheel steps through: whole numbers when zoomed in (every block stays crisp), halves when
-/// zoomed out (a pixel then covers 2, 4, 8... blocks and reads a coarser tile level).
-pub const ZOOM_STEPS: [f64; 12] =
-    [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+/// Pixels per block the wheel steps through: each notch changes the zoom by a third to a half, so the picture never
+/// jumps. The 3-pixel steps and up are whole numbers, and 1 is the step the map opens at.
+pub const ZOOM_STEPS: [f64; 17] = [
+    1.0 / 16.0,
+    1.0 / 12.0,
+    1.0 / 8.0,
+    1.0 / 6.0,
+    1.0 / 4.0,
+    1.0 / 3.0,
+    1.0 / 2.0,
+    2.0 / 3.0,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    8.0,
+    12.0,
+    16.0,
+];
+/// The step the map opens at: 1 pixel per block.
+const START: usize = 8;
 
 /// How quickly the zoom eases, per second (the picture covers ~63% of the way in `1 / EASE` seconds).
-const EASE: f64 = 16.0;
+const EASE: f64 = 11.0;
 /// Drag speed decays by this factor per second after release.
 const FRICTION: f64 = 7.0;
 /// Under this speed (blocks per second) inertia stops.
@@ -31,7 +50,7 @@ pub struct Camera {
 
 impl Camera {
     pub fn new(x: f64, z: f64) -> Camera {
-        let step = 4; // 1 pixel per block
+        let step = START;
         Camera {
             x,
             z,
@@ -167,7 +186,7 @@ mod tests {
             assert!((now.0 - before.0).abs() < 1e-6 && (now.1 - before.1).abs() < 1e-6);
         }
         settle(&mut c, (0.0, 0.0));
-        assert_eq!(c.scale, ZOOM_STEPS[6]);
+        assert_eq!(c.scale, ZOOM_STEPS[START + 2]);
     }
 
     #[test]
