@@ -1,8 +1,9 @@
-//! The map's memory: one tile per chunk, each holding what was read from the world (`Column`s) and the picture made
-//! from it (the shaded colours and their mip levels, so a zoomed-out map reads fewer, larger pixels).
+//! The map's memory: one tile per chunk, holding what was read from the world (its `Column`s) and the picture made
+//! from it: the lit colours and their mip levels, so a zoomed-out map reads fewer, larger pixels.
 
 use crate::color::{self, CLEAR, Rgba};
-use std::collections::HashMap;
+use crate::light::Light;
+use std::collections::{HashMap, HashSet};
 
 /// A chunk's side in blocks.
 pub const CHUNK: i32 = 16;
@@ -15,40 +16,34 @@ pub const NONE: u32 = u32::MAX;
 /// What the world gave for one block column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Column {
-    /// The height the relief is read from: the first free Y above the surface, and under water the same for the sea
-    /// floor (the water itself is flat).
+    /// The height the relief is read from: one above the ground's top block (plants, snow and carpets on it left
+    /// out), and under water one above the sea floor.
     pub height: i16,
-    /// The colour the column shows before shading: its top block's texture, tinted by its biome, with water laid
-    /// over what lies under it. Alpha 0: nothing known (not loaded, or a void column).
+    /// The colour of what is seen on top, before light: the top block's texture tinted by its biome (grass, a
+    /// flower, snow, the weed on a sea floor). Alpha 0: nothing known (not loaded, or a void column).
     pub color: Rgba,
-    /// Water on top: `height` is then the sea floor, and its relief shows through the water more faintly.
-    pub water: bool,
+    /// Water over it: the water's colour, tinted by its biome, with how opaque it is in alpha. Clear when dry.
+    pub water: Rgba,
+    /// How deep that water is, in blocks.
+    pub depth: u8,
+    /// It gives light of its own (lava, a light block): drawn at its colour, unlit.
+    pub glow: bool,
+    /// The Y of the topmost block (the water's surface over a sea), for what the cursor shows.
+    pub top: i16,
+    /// Its biome, as an index of [`MapStore::biome_name`].
+    pub biome: u16,
 }
 
 impl Column {
-    pub const UNKNOWN: Column = Column { height: 0, color: CLEAR, water: false };
-}
+    pub const UNKNOWN: Column =
+        Column { height: 0, color: CLEAR, water: CLEAR, depth: 0, glow: false, top: 0, biome: 0 };
 
-/// How strongly the relief shows. Light comes from the upper left (north-west) and low in the sky: a slope that faces
-/// north or west is brighter, one that faces south or east is darker, and a block lying in the shadow of something
-/// taller to its north-west is darker still. Under water the same relief shows at `water` strength.
-#[derive(Clone, Copy, Debug)]
-pub struct Shading {
-    pub north: f32,
-    pub west: f32,
-    /// How much a block loses for each of the three rays toward the light that something taller blocks.
-    pub shadow: f32,
-    /// How far (in blocks) a shadow reaches.
-    pub reach: i32,
-    /// The share of the relief that shows through water.
-    pub water: f32,
-    pub min: f32,
-    pub max: f32,
-}
+    pub fn known(&self) -> bool {
+        color::alpha(self.color) != 0
+    }
 
-impl Default for Shading {
-    fn default() -> Self {
-        Shading { north: 0.10, west: 0.07, shadow: 0.13, reach: 4, water: 0.6, min: 0.5, max: 1.45 }
+    pub fn wet(&self) -> bool {
+        color::alpha(self.water) != 0
     }
 }
 
@@ -68,6 +63,10 @@ impl Chunk {
         }
     }
 
+    pub fn pos(&self) -> (i32, i32) {
+        self.pos
+    }
+
     pub fn column(&self, x: usize, z: usize) -> Column {
         self.cols[z * 16 + x]
     }
@@ -81,8 +80,13 @@ impl Chunk {
 pub struct MapStore {
     slab: Vec<Chunk>,
     index: HashMap<(i32, i32), u32>,
-    shading: Shading,
+    light: Light,
     version: u64,
+    /// Chunks whose pictures changed since the last [`MapStore::take_changed`].
+    changed: Vec<(i32, i32)>,
+    changed_set: HashSet<(i32, i32)>,
+    biomes: Vec<String>,
+    biome_index: HashMap<String, u16>,
 }
 
 impl Default for MapStore {
@@ -93,7 +97,16 @@ impl Default for MapStore {
 
 impl MapStore {
     pub fn new() -> MapStore {
-        MapStore { slab: Vec::new(), index: HashMap::new(), shading: Shading::default(), version: 0 }
+        MapStore {
+            slab: Vec::new(),
+            index: HashMap::new(),
+            light: Light::default(),
+            version: 0,
+            changed: Vec::new(),
+            changed_set: HashSet::new(),
+            biomes: vec![String::new()],
+            biome_index: HashMap::new(),
+        }
     }
 
     /// Changes whenever any picture changes: a renderer that drew at this version has nothing new to draw.
@@ -121,10 +134,24 @@ impl MapStore {
         self.index.get(&(cx, cz)).map(|&s| &self.slab[s as usize])
     }
 
-    pub fn set_shading(&mut self, shading: Shading) {
-        self.shading = shading;
-        let slots: Vec<u32> = (0..self.slab.len() as u32).collect();
-        for s in slots {
+    /// The index of biome `name` (`minecraft:plains`), adding it when new; 0 is "unknown".
+    pub fn biome(&mut self, name: &str) -> u16 {
+        if let Some(&i) = self.biome_index.get(name) {
+            return i;
+        }
+        let i = self.biomes.len().min(u16::MAX as usize) as u16;
+        self.biomes.push(name.to_owned());
+        self.biome_index.insert(name.to_owned(), i);
+        i
+    }
+
+    pub fn biome_name(&self, index: u16) -> &str {
+        self.biomes.get(index as usize).map_or("", String::as_str)
+    }
+
+    pub fn set_light(&mut self, light: Light) {
+        self.light = light;
+        for s in 0..self.slab.len() as u32 {
             self.reshade(s);
         }
         self.version += 1;
@@ -134,11 +161,17 @@ impl MapStore {
     pub fn column(&self, x: i32, z: i32) -> Option<Column> {
         let c = self.chunk(x.div_euclid(CHUNK), z.div_euclid(CHUNK))?;
         let col = c.column(x.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
-        (color::alpha(col.color) != 0).then_some(col)
+        col.known().then_some(col)
     }
 
-    /// Stores a chunk's 256 columns (row by row from its north-west corner) and redraws it and the two tiles its
-    /// edge shades: the ones to the south, the east and the south-east.
+    /// The chunks whose pictures changed since the last call, each once.
+    pub fn take_changed(&mut self) -> Vec<(i32, i32)> {
+        self.changed_set.clear();
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Stores a chunk's 256 columns (row by row from its north-west corner) and redraws it and the tiles its edge
+    /// lights: the one to the south and the one to the east.
     pub fn set_chunk(&mut self, cx: i32, cz: i32, cols: &[Column]) {
         assert_eq!(cols.len(), AREA, "a chunk has 256 columns");
         let slot = match self.index.get(&(cx, cz)) {
@@ -155,7 +188,7 @@ impl MapStore {
         }
         self.slab[slot as usize].cols.copy_from_slice(cols);
         self.reshade(slot);
-        for (dx, dz) in [(0, 1), (1, 0), (1, 1)] {
+        for (dx, dz) in [(0, 1), (1, 0)] {
             if let Some(&n) = self.index.get(&(cx + dx, cz + dz)) {
                 self.reshade(n);
             }
@@ -165,49 +198,45 @@ impl MapStore {
 
     fn reshade(&mut self, slot: u32) {
         let (cx, cz) = self.slab[slot as usize].pos;
-        let sh = self.shading;
-        // this tile and its eight neighbours, so a block finds the heights around it by index
-        let mut around: [[Option<u32>; 3]; 3] = [[None; 3]; 3];
-        for (j, row) in around.iter_mut().enumerate() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                *cell = self.index.get(&(cx + i as i32 - 1, cz + j as i32 - 1)).copied();
-            }
-        }
-        // the `(height, water)` of the column at `(x, z)` of this tile's space, if known
-        let known = |x: i32, z: i32| -> Option<(i32, bool)> {
-            let (i, j) = ((x.div_euclid(CHUNK) + 1) as usize, (z.div_euclid(CHUNK) + 1) as usize);
-            let c = &self.slab[around.get(j)?.get(i).copied()?? as usize];
-            let col = c.cols[(z.rem_euclid(CHUNK) * CHUNK + x.rem_euclid(CHUNK)) as usize];
-            (color::alpha(col.color) != 0).then_some((col.height as i32, col.water))
+        let light = self.light;
+        // the tiles to the north and the west, whose edge columns this one's edge is lit against
+        let north = self.index.get(&(cx, cz - 1)).copied();
+        let west = self.index.get(&(cx - 1, cz)).copied();
+        let at = |x: i32, z: i32| -> Option<Column> {
+            let s = match (x < 0, z < 0) {
+                (false, false) => slot,
+                (true, false) => west?,
+                (false, true) => north?,
+                (true, true) => return None,
+            };
+            let col = self.slab[s as usize].cols[(z.rem_euclid(CHUNK) * CHUNK + x.rem_euclid(CHUNK)) as usize];
+            col.known().then_some(col)
         };
         let mut level0 = vec![CLEAR; AREA];
         for z in 0..CHUNK {
             for x in 0..CHUNK {
                 let col = self.slab[slot as usize].cols[(z * CHUNK + x) as usize];
-                if color::alpha(col.color) == 0 {
+                if !col.known() {
                     continue;
                 }
                 let h = col.height as i32;
-                // a height difference to a neighbour, none across a shore (land against a sea floor means nothing)
-                let rise = |dx: i32, dz: i32, d: i32| -> i32 {
-                    known(x + dx * d, z + dz * d).filter(|&(_, w)| w == col.water).map_or(0, |(n, _)| n - h)
+                // a step to a neighbour of the same kind: land against a sea floor is a shore, not a cliff
+                let rise =
+                    |nx: i32, nz: i32| at(nx, nz).filter(|n| n.wet() == col.wet()).map_or(0, |n| h - n.height as i32);
+                let ground = if col.glow {
+                    color::opaque(col.color)
+                } else {
+                    light.ground(color::opaque(col.color), h, rise(x, z - 1), rise(x - 1, z))
                 };
-                let slope =
-                    sh.north * (-rise(0, -1, 1)).clamp(-5, 5) as f32 + sh.west * (-rise(-1, 0, 1)).clamp(-5, 5) as f32;
-                let mut shadowed = 0;
-                if !col.water {
-                    for (dx, dz) in [(-1, -1), (-1, 0), (0, -1)] {
-                        if (1..=sh.reach).any(|d| rise(dx, dz, d) > d + 1) {
-                            shadowed += 1;
-                        }
-                    }
-                }
-                let k = 1.0 + slope * if col.water { sh.water } else { 1.0 } - sh.shadow * shadowed as f32;
-                level0[(z * CHUNK + x) as usize] = color::scale(col.color, k.clamp(sh.min, sh.max));
+                level0[(z * CHUNK + x) as usize] =
+                    if col.wet() { light.water(ground, col.water, col.depth) } else { ground };
             }
         }
         let chunk = &mut self.slab[slot as usize];
-        chunk.mips[0] = level0;
+        let before = std::mem::replace(&mut chunk.mips[0], level0);
+        if before == chunk.mips[0] {
+            return;
+        }
         for l in 1..LEVELS {
             let side = (CHUNK as usize) >> l;
             let prev = (CHUNK as usize) >> (l - 1);
@@ -220,6 +249,9 @@ impl MapStore {
             }
             chunk.mips[l] = out;
         }
+        if self.changed_set.insert((cx, cz)) {
+            self.changed.push((cx, cz));
+        }
     }
 }
 
@@ -228,60 +260,78 @@ mod tests {
     use super::*;
     use crate::color::pack;
 
+    fn land(h: i16, c: Rgba) -> Column {
+        Column { height: h, color: c, ..Column::UNKNOWN }
+    }
+
     fn flat(h: i16, c: Rgba) -> Vec<Column> {
-        vec![Column { height: h, color: c, water: false }; AREA]
+        vec![land(h, c); AREA]
+    }
+
+    fn red(s: &MapStore, cx: i32, cz: i32, x: usize, z: usize) -> u8 {
+        color::rgb(s.chunk(cx, cz).unwrap().pixels(0)[z * 16 + x])[0]
     }
 
     #[test]
-    fn flat_ground_keeps_its_colour() {
+    fn flat_ground_is_lit_evenly() {
         let mut s = MapStore::new();
-        let c = pack(100, 150, 50, 255);
-        s.set_chunk(0, 0, &flat(64, c));
-        assert_eq!(s.chunk(0, 0).unwrap().pixels(0)[5 * 16 + 5], c);
+        s.set_chunk(0, 0, &flat(70, pack(100, 150, 50, 255)));
+        let px = s.chunk(0, 0).unwrap().pixels(0);
+        assert!(px.iter().all(|&p| p == px[0]));
+        assert!(color::rgb(px[0])[0] >= 100, "lit about at its colour");
     }
 
     #[test]
     fn a_slope_facing_the_light_is_brighter_than_one_facing_away() {
         let c = pack(100, 100, 100, 255);
         // height rises to the south: each column is higher than the one north of it
-        let rising: Vec<Column> =
-            (0..AREA).map(|i| Column { height: 60 + (i / 16) as i16, color: c, water: false }).collect();
-        let falling: Vec<Column> =
-            (0..AREA).map(|i| Column { height: 80 - (i / 16) as i16, color: c, water: false }).collect();
+        let rising: Vec<Column> = (0..AREA).map(|i| land(70 + (i / 16) as i16, c)).collect();
+        let falling: Vec<Column> = (0..AREA).map(|i| land(90 - (i / 16) as i16, c)).collect();
         let (mut a, mut b) = (MapStore::new(), MapStore::new());
         a.set_chunk(0, 0, &rising);
         b.set_chunk(0, 0, &falling);
-        let lum = |s: &MapStore| color::rgb(s.chunk(0, 0).unwrap().pixels(0)[8 * 16 + 8])[0];
-        assert!(lum(&a) > 100 && lum(&b) < 100, "{} {}", lum(&a), lum(&b));
+        assert!(
+            red(&a, 0, 0, 8, 8) > 110 && red(&b, 0, 0, 8, 8) < 70,
+            "{} {}",
+            red(&a, 0, 0, 8, 8),
+            red(&b, 0, 0, 8, 8)
+        );
+    }
+
+    #[test]
+    fn one_step_draws_one_line() {
+        // a terrace: the northern half one block higher. Only the first row south of the step is in the shade.
+        let c = pack(100, 100, 100, 255);
+        let cols: Vec<Column> = (0..AREA).map(|i| land(if i / 16 < 8 { 71 } else { 70 }, c)).collect();
+        let mut s = MapStore::new();
+        s.set_chunk(0, 0, &cols);
+        let (above, line, below) = (red(&s, 0, 0, 5, 7), red(&s, 0, 0, 5, 8), red(&s, 0, 0, 5, 9));
+        assert_eq!(above, below);
+        assert!(line < above * 2 / 3, "{line} {above}");
     }
 
     #[test]
     fn a_sea_floor_shows_through_water_more_faintly_than_land() {
         let c = pack(100, 100, 100, 255);
-        let ramp = |water: bool| -> Vec<Column> {
-            (0..AREA).map(|i| Column { height: 60 + (i / 16) as i16, color: c, water }).collect()
+        let water = pack(40, 80, 160, 180);
+        let ramp = |wet: bool| -> Vec<Column> {
+            (0..AREA)
+                .map(|i| Column {
+                    water: if wet { water } else { CLEAR },
+                    depth: if wet { 3 } else { 0 },
+                    ..land(50 + (i / 16) as i16, c)
+                })
+                .collect()
         };
-        let (mut land, mut sea) = (MapStore::new(), MapStore::new());
-        land.set_chunk(0, 0, &ramp(false));
+        let (mut dry, mut sea) = (MapStore::new(), MapStore::new());
+        dry.set_chunk(0, 0, &ramp(false));
         sea.set_chunk(0, 0, &ramp(true));
-        let lum = |s: &MapStore| color::rgb(s.chunk(0, 0).unwrap().pixels(0)[8 * 16 + 8])[0] as i32;
-        assert!(lum(&sea) > 100, "the floor's slope still shows");
-        assert!(lum(&sea) < lum(&land), "but less than on land");
-    }
-
-    #[test]
-    fn a_block_behind_a_tall_one_lies_in_its_shadow() {
-        let c = pack(100, 100, 100, 255);
-        // a flat plain with a wall of columns 6 high along the north-west of the chunk's middle
-        let mut cols = flat(64, c);
-        for i in 0..16 {
-            cols[6 * 16 + i].height = 70;
-        }
-        let mut s = MapStore::new();
-        s.set_chunk(0, 0, &cols);
-        let lum = |x: usize, z: usize| color::rgb(s.chunk(0, 0).unwrap().pixels(0)[z * 16 + x])[0];
-        assert!(lum(8, 8) < 100, "two blocks south of the wall is shaded");
-        assert_eq!(lum(8, 13), 100, "far from it the ground is lit");
+        let flat_sea: Vec<Column> = (0..AREA).map(|_| Column { water, depth: 3, ..land(50, c) }).collect();
+        let mut calm = MapStore::new();
+        calm.set_chunk(0, 0, &flat_sea);
+        let (d, s, f) = (red(&dry, 0, 0, 8, 8) as i32, red(&sea, 0, 0, 8, 8) as i32, red(&calm, 0, 0, 8, 8) as i32);
+        assert!(s != f, "the floor's slope still shows");
+        assert!((s - f).abs() < (d - 100).abs(), "but less than on land: {s} {f} {d}");
     }
 
     #[test]
@@ -289,37 +339,39 @@ mod tests {
         let c = pack(100, 100, 100, 255);
         let cols: Vec<Column> = (0..AREA)
             .map(|i| {
-                if i % 16 < 8 {
-                    Column { height: 70, color: c, water: false }
+                if i / 16 < 8 {
+                    land(70, c)
                 } else {
-                    Column { height: 40, color: c, water: true }
+                    Column { water: pack(40, 80, 160, 180), depth: 20, ..land(50, c) }
                 }
             })
             .collect();
         let mut s = MapStore::new();
         s.set_chunk(0, 0, &cols);
-        let lum = |x: usize| color::rgb(s.chunk(0, 0).unwrap().pixels(0)[8 * 16 + x])[0];
-        assert_eq!((lum(7), lum(8)), (100, 100));
+        // the first row of sea south of the shore is lit as the open sea is
+        assert_eq!(red(&s, 0, 0, 5, 8), red(&s, 0, 0, 5, 12));
     }
 
     #[test]
-    fn a_new_neighbour_reshades_the_edge_row_it_lights() {
+    fn a_new_neighbour_relights_the_edge_row_it_faces() {
         let c = pack(100, 100, 100, 255);
         let mut s = MapStore::new();
         s.set_chunk(0, 1, &flat(70, c)); // south chunk first: nothing north of it yet
-        let before = s.chunk(0, 1).unwrap().pixels(0)[0];
-        assert_eq!(before, c);
-        s.set_chunk(0, 0, &flat(60, c)); // the north chunk is lower, so the south chunk's first row faces north
-        assert!(color::rgb(s.chunk(0, 1).unwrap().pixels(0)[0])[0] > 100);
+        let before = red(&s, 0, 1, 0, 0);
+        s.set_chunk(0, 0, &flat(71, c)); // the north chunk is higher: the south chunk's first row is in its shade
+        assert!(red(&s, 0, 1, 0, 0) < before);
+        assert_eq!(red(&s, 0, 1, 0, 1), before);
+        assert!(s.take_changed().contains(&(0, 1)));
+        assert!(s.take_changed().is_empty());
     }
 
     #[test]
     fn mips_average_and_top_level_is_one_pixel() {
         let mut s = MapStore::new();
-        s.set_chunk(-3, 7, &flat(64, pack(10, 20, 30, 255)));
+        s.set_chunk(-3, 7, &flat(70, pack(10, 20, 30, 255)));
         let t = s.chunk(-3, 7).unwrap();
         assert_eq!(t.pixels(1).len(), 64);
-        assert_eq!(t.pixels(4), &[pack(10, 20, 30, 255)]);
+        assert_eq!(t.pixels(4), &[t.pixels(0)[0]]);
     }
 
     #[test]
@@ -338,5 +390,15 @@ mod tests {
         s.set_chunk(-1, -1, &flat(64, pack(9, 9, 9, 255)));
         assert!(s.column(-1, -1).is_some());
         assert!(s.column(0, -1).is_none());
+    }
+
+    #[test]
+    fn biomes_are_kept_by_index() {
+        let mut s = MapStore::new();
+        let p = s.biome("minecraft:plains");
+        assert_eq!(s.biome("minecraft:plains"), p);
+        assert_ne!(s.biome("minecraft:ocean"), p);
+        assert_eq!(s.biome_name(p), "minecraft:plains");
+        assert_eq!(s.biome_name(0), "");
     }
 }

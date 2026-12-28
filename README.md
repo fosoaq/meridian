@@ -5,11 +5,20 @@ It is written from scratch and uses only the public mod API.
 
 **Prototype.** This version exists to judge how the map looks, how it moves and what it costs.
 
-- **Minimap**, top right. It turns with you (or keeps north up), square or round, four sizes, zoom keys `=` and `-`.
-- **World map**, `M`. Drag to move (it keeps drifting a little), the wheel zooms towards the cursor, arrow keys or
-  `W A S D` move, `Space` returns to you, `+` and `-` zoom, `Esc` closes.
-- Blocks are drawn with the mean colour of their own top texture (your resource pack included), tinted as the game tints
-  them, shaded by the slope, with water laid over its floor by depth.
+- **Minimap**, top right, sized to your screen. It turns with you (or keeps north up, with an N on its rim when it
+  turns), square or round, four sizes, zoom keys `=` and `-`.
+- **World map**, `M`. Drag to move (it keeps drifting a little), the wheel zooms smoothly towards the cursor, arrow
+  keys or `W A S D` move, `Space` returns to you, `+` and `-` zoom, `Esc` or `M` closes. The line at the bottom shows
+  the block under the cursor, its height and biome. The map opens at the zoom you left it at.
+- **How it looks.** Each block is the mean colour of its own top texture (your resource pack included), tinted as the
+  game tints it. A low sun in the north-north-west and a bluish sky light the relief, so every rise of the land draws
+  a line. Water lies over its floor like tinted glass: clear in the shallows, where sand and seagrass show, deep blue
+  far down. Flowers, snow, fallen leaves and kelp show; short grass, torches and glass are looked through.
+- **How it moves.** The world map is made of tiles drawn once and stretched by the GPU: zooming or dragging moves no
+  block, it only grows or shrinks. Zoomed out, tiles of averaged blocks take over, so nothing flickers.
+- **What it knows.** Every chunk the game loads around you. In single player, also everything your world's save holds
+  within about a thousand blocks, read in the background when you join.
 
 Built in Rust with no dependencies outside the SDK: the part that does not need the game is the crate
-`src/core` (`cargo test --manifest-path src/core/Cargo.toml`).
+`src/core` (`cargo test --manifest-path src/core/Cargo.toml`). Setting `MERIDIAN_PERF` in the game's environment
+prints what the map costs every five seconds.

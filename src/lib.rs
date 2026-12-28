@@ -1,33 +1,53 @@
 //! Meridian: a minimap and a world map for Horizon, written from scratch.
 //!
-//! The game side is thin: it reads columns of the world the client holds, hands them to `meridian-core`, and
-//! uploads the pixels the core draws as two dynamic textures (the minimap and the big map).
+//! The game side is thin: it reads columns of the world the client holds and hands them to `meridian-core`, which
+//! lights them into pictures. The big map is drawn from tiles the GPU stretches (made once, never redrawn to zoom);
+//! the minimap, which turns with the player, is drawn on the CPU into one texture. Arrows are triangles, drawn at
+//! the screen's own resolution.
 
 mod palette;
+mod perf;
+mod save;
 mod scan;
+mod tiles;
 
 use std::sync::Mutex;
 use std::time::Instant;
 
-use meridian_core::{Arrow, Camera, MapStore, Options, Shape, View, color, draw_arrow, map_layout, mini_side, render};
+use meridian_core::tiles::{self as grid, TILE, TileKey};
+use meridian_core::{Camera, MapStore, Options, Pointer, Shape, View, color, mini_side, render};
 use mod_api::{
-    ClientHost, ClientTickPostEvent, Flow, GuiRenderPostEvent, Hooks, Identifier, KeyRegistration,
-    RenderFramePostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ClientHost, ClientTickPostEvent, DrawContext, Flow, GuiRenderPostEvent, GuiVertex, Hooks, Identifier,
+    KeyRegistration, RenderFramePostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
 };
+
+use crate::tiles::{TileCache, stand_in};
 
 pub(crate) const ID: &str = "meridian";
 const KEY_MAP: &str = "map";
 const KEY_ZOOM_IN: &str = "zoom_in";
 const KEY_ZOOM_OUT: &str = "zoom_out";
 const MINI_TEX: &str = "meridian:minimap";
-/// The longest side the game allows a dynamic texture.
-const MAX_SIDE: usize = 1024;
-/// What a mod's dynamic textures may hold in all (4 MiB of RGBA), in texels, with a margin.
-const TEXEL_BUDGET: usize = 1_000_000;
+/// The longest side asked of a texture: every GPU the game runs on takes this.
+const MAX_SIDE: usize = 4096;
+/// Chunks of a single player's save turned into map columns per tick, at most.
+const SAVED_PER_TICK: usize = 8;
+/// New map tiles made in one frame at most: the rest come over the next frames, a coarser tile standing in.
+const TILES_PER_FRAME: usize = 6;
+/// How far inside a tile's far edges it is sampled, in texels (see `screen_render_post`).
+const EDGE: f32 = 1.0 / 256.0;
+/// The zoom the map opens at the first time, in GUI pixels per block.
+const MAP_ZOOM: f64 = 2.0;
 
 /// Pixels per block of the minimap, by zoom step.
 const MINI_SCALES: [f64; 6] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0];
+
+/// The map's background, where nothing is known.
+const UNKNOWN: u32 = 0xFF0C0D10;
+const ARROW_FILL: u32 = 0xFFF2F2F2;
+const ARROW_EDGE: u32 = 0xFF1B1C20;
+const ARROW_SHADOW: u32 = 0x70000000;
 
 mod setting {
     pub const ROTATE: &str = "rotate";
@@ -46,7 +66,7 @@ struct Texture {
 impl Texture {
     fn upload(&mut self, host: &mut dyn ClientHost, name: &str, w: usize, h: usize, pixels: &[u32]) {
         let Ok(id) = Identifier::parse(name) else { return };
-        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let bytes = tiles::bytes(pixels);
         let done = if self.made {
             host.update_dynamic_texture(&id, w as u32, h as u32, &bytes)
         } else {
@@ -62,7 +82,7 @@ impl Texture {
     }
 }
 
-/// What a picture was drawn from, so an unchanged one is not drawn again.
+/// What the minimap was drawn from, so an unchanged one is not drawn again.
 #[derive(Clone, Copy, PartialEq, Default)]
 struct Drawn {
     version: u64,
@@ -70,7 +90,7 @@ struct Drawn {
     z: i64,
     scale: i64,
     heading: i64,
-    size: (usize, usize),
+    size: usize,
     flags: u32,
     valid: bool,
 }
@@ -79,6 +99,11 @@ struct State {
     stores: std::collections::HashMap<String, MapStore>,
     scanner: scan::Scanner,
     palette: palette::Palette,
+    /// The tints the game gave blocks where the client held the world, for chunks read from a save.
+    tints: scan::Tints,
+    /// A single player's own world, read from its save, and the dimension it is read for.
+    save: Option<save::SaveImport>,
+    save_dimension: String,
     dimension: String,
     /// The camera's position and yaw this frame.
     player: (f64, f64, f32),
@@ -86,22 +111,19 @@ struct State {
     mini_step: usize,
     mini: Texture,
     mini_drawn: Drawn,
-    /// The big map's picture, cut into vertical strips: one texture each.
-    map: Vec<Texture>,
-    /// Each strip's first texel column and width.
-    map_strips: Vec<(usize, usize)>,
-    /// The picture's size in texels.
-    map_picture: (usize, usize),
-    map_drawn: Drawn,
-    /// The size of the game's GUI in GUI pixels, as the last HUD frame saw it.
-    gui_size: (f32, f32),
+    tiles: TileCache,
     camera: Camera,
+    /// The zoom the map had when it was last closed, so it opens as it was left.
+    map_zoom: f64,
     map_open: bool,
     map_size: (f32, f32),
     mouse: (f32, f32),
     last_frame: Instant,
     dragging: bool,
     close: bool,
+    /// The size of the game's GUI in GUI pixels, as the last HUD frame saw it.
+    gui_size: (f32, f32),
+    perf: Option<perf::Perf>,
 }
 
 impl Default for State {
@@ -110,24 +132,26 @@ impl Default for State {
             stores: Default::default(),
             scanner: scan::Scanner::default(),
             palette: palette::Palette::default(),
+            tints: scan::Tints::default(),
+            save: None,
+            save_dimension: String::new(),
             dimension: String::new(),
             player: (0.0, 0.0, 0.0),
             in_world: false,
             mini_step: 2,
             mini: Texture::default(),
             mini_drawn: Drawn::default(),
-            map: Vec::new(),
-            map_strips: Vec::new(),
-            map_picture: (0, 0),
-            gui_size: (854.0, 480.0),
-            map_drawn: Drawn::default(),
-            camera: Camera::new(0.0, 0.0),
+            tiles: TileCache::default(),
+            camera: Camera::new(0.0, 0.0, MAP_ZOOM),
+            map_zoom: MAP_ZOOM,
             map_open: false,
             map_size: (854.0, 480.0),
             mouse: (0.0, 0.0),
             last_frame: Instant::now(),
             dragging: false,
             close: false,
+            gui_size: (854.0, 480.0),
+            perf: perf::Perf::from_env(),
         }
     }
 }
@@ -141,13 +165,109 @@ fn quantise(v: f64) -> i64 {
     (v * 64.0).round() as i64
 }
 
+fn gui_scale(host: &dyn ClientHost) -> usize {
+    host.gui_scale().unwrap_or(2).max(1) as usize
+}
+
+/// The big map as a frame shows it: the level its tiles are read at and where the world lies on the screen.
+struct MapFrame {
+    level: usize,
+    /// GUI pixels per block.
+    scale: f64,
+    /// The world position at the middle of the screen.
+    x: f64,
+    z: f64,
+    w: f64,
+    h: f64,
+}
+
+impl MapFrame {
+    fn new(cam: &Camera, (w, h): (f32, f32), gui: usize) -> MapFrame {
+        let level = grid::level_for(cam.scale * gui as f64);
+        MapFrame { level, scale: cam.scale, x: cam.x, z: cam.z, w: w as f64, h: h as f64 }
+    }
+
+    /// The tiles it needs, nearest the middle first.
+    fn needed(&self) -> Vec<TileKey> {
+        let (hw, hh) = (self.w / 2.0 / self.scale, self.h / 2.0 / self.scale);
+        let rect = [self.x - hw, self.z - hh, self.x + hw, self.z + hh];
+        let mut keys: Vec<TileKey> = grid::covering(self.level, rect).collect();
+        let span = grid::span(self.level) as f64;
+        keys.sort_by(|a, b| {
+            let d = |k: &TileKey| {
+                let (ox, oz) = k.origin();
+                ((ox as f64 + span / 2.0 - self.x).powi(2) + (oz as f64 + span / 2.0 - self.z).powi(2)) as i64
+            };
+            d(a).cmp(&d(b))
+        });
+        keys
+    }
+
+    /// Where a world position lies on the screen, in GUI pixels.
+    fn to_screen(&self, wx: f64, wz: f64) -> (f64, f64) {
+        ((wx - self.x) * self.scale + self.w / 2.0, (wz - self.z) * self.scale + self.h / 2.0)
+    }
+
+    /// The screen rectangle `[x, y, w, h]` a tile covers.
+    fn rect(&self, key: TileKey) -> [f32; 4] {
+        let (ox, oz) = key.origin();
+        let span = grid::span(key.level as usize) as f64;
+        // both corners from the world grid, so neighbouring tiles meet on the same pixel edge
+        let (x0, y0) = self.to_screen(ox as f64, oz as f64);
+        let (x1, y1) = self.to_screen(ox as f64 + span, oz as f64 + span);
+        [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32]
+    }
+}
+
+/// The player's arrow: a soft shadow, a dark border and a light fill.
+fn draw_pointer(draw: &mut dyn DrawContext, p: Pointer) {
+    let tri = |t: [[f32; 2]; 3], argb: u32| t.map(|pos| GuiVertex { pos, argb });
+    let shadow = Pointer { x: p.x + p.size * 0.12, y: p.y + p.size * 0.18, ..p };
+    let mut tris = Vec::with_capacity(6);
+    tris.extend(shadow.border(p.size * 0.18).map(|t| tri(t, ARROW_SHADOW)));
+    tris.extend(p.border(p.size * 0.16).map(|t| tri(t, ARROW_EDGE)));
+    tris.extend(p.fill().map(|t| tri(t, ARROW_FILL)));
+    draw.triangles(&tris);
+}
+
+/// A round badge: a filled sixteen-sided polygon.
+fn disc(draw: &mut dyn DrawContext, x: f32, y: f32, r: f32, argb: u32) {
+    let at = |i: usize| {
+        let a = i as f32 * std::f32::consts::TAU / 16.0;
+        GuiVertex { pos: [x + r * a.cos(), y + r * a.sin()], argb }
+    };
+    let centre = GuiVertex { pos: [x, y], argb };
+    let tris: Vec<[GuiVertex; 3]> = (0..16).map(|i| [centre, at(i), at(i + 1)]).collect();
+    draw.triangles(&tris);
+}
+
+/// The map's line under the screen: the block under the cursor, its biome, and the zoom.
+fn status_line(host: &dyn ClientHost, st: &State, frame: &MapFrame) -> String {
+    let (wx, wz) = (
+        frame.x + (st.mouse.0 as f64 - frame.w / 2.0) / frame.scale,
+        frame.z + (st.mouse.1 as f64 - frame.h / 2.0) / frame.scale,
+    );
+    let (bx, bz) = (wx.floor() as i32, wz.floor() as i32);
+    let mut line = match st.stores.get(&st.dimension).and_then(|s| s.column(bx, bz).map(|c| (s, c))) {
+        Some((store, col)) => {
+            let biome = store.biome_name(col.biome);
+            let name =
+                host.translate(&format!("biome.{}", biome.replace(':', "."))).unwrap_or_else(|| biome.to_owned());
+            format!("{bx}, {}, {bz}    {name}", col.top)
+        }
+        None => format!("{bx}, {bz}"),
+    };
+    line.push_str(&format!("    {}", zoom_label(frame.scale)));
+    line
+}
+
 #[mod_api::horizon_mod]
 impl Hooks for Meridian {
     fn register(&self, registrar: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         let settings = [
             mod_api::SettingSpec::toggle(setting::ROTATE, "meridian.settings.rotate", true),
             mod_api::SettingSpec::toggle(setting::CIRCLE, "meridian.settings.circle", false),
-            mod_api::SettingSpec::toggle(setting::SMOOTH, "meridian.settings.smooth", false),
+            mod_api::SettingSpec::toggle(setting::SMOOTH, "meridian.settings.smooth", true),
             mod_api::SettingSpec::choice(
                 setting::SIZE,
                 "meridian.settings.size",
@@ -178,6 +298,11 @@ impl Hooks for Meridian {
         st.in_world = host.local_player().is_some();
         if !st.in_world {
             st.map_open = false;
+            st.save = None;
+            st.save_dimension.clear();
+            if !st.tiles.is_empty() {
+                st.tiles.clear(host);
+            }
             return;
         }
         if st.close {
@@ -189,7 +314,7 @@ impl Hooks for Meridian {
                 host.mod_screen_close(ID);
             } else if host.playing() && host.mod_screen_open(ID) {
                 let (x, z, _) = st.player;
-                st.camera = Camera::new(x, z);
+                st.camera = Camera::new(x, z, st.map_zoom);
             }
         }
         let mut zoom = 0i32;
@@ -202,9 +327,35 @@ impl Hooks for Meridian {
         if zoom != 0 {
             st.mini_step = (st.mini_step as i32 + zoom).clamp(0, MINI_SCALES.len() as i32 - 1) as usize;
         }
-        st.map_open = host.mod_screen() == Some(ID);
-        let State { stores, scanner, palette, dimension, player, .. } = &mut *st;
-        scanner.tick(host, stores, palette, dimension, *player);
+        let open = host.mod_screen() == Some(ID);
+        if st.map_open && !open {
+            st.map_zoom = st.camera.target_scale();
+        }
+        st.map_open = open;
+        let started = Instant::now();
+        let State { stores, scanner, palette, tints, save, save_dimension, dimension, player, perf, .. } = &mut *st;
+        let mut read = scanner.tick(host, stores, palette, tints, dimension, *player);
+        // a single player's own world: what its save holds, nearest first, a few chunks a tick
+        if !dimension.is_empty() && *save_dimension != *dimension && scanner.settled() {
+            *save_dimension = dimension.clone();
+            let centre = ((player.0.floor() as i32) >> 4, (player.1.floor() as i32) >> 4);
+            *save = save::own_world(host)
+                .and_then(|w| save::region_dir(&w, dimension))
+                .map(|dir| save::SaveImport::start(dir, centre, tints.places_version));
+        }
+        if let Some(import) = save {
+            import.maybe_again(tints.places_version);
+            if !import.finished() {
+                let store = stores.entry(dimension.clone()).or_default();
+                let level = host.level(dimension);
+                read += import.pump(host, level, palette, store, tints, |c| scanner.has_read(c), SAVED_PER_TICK);
+            }
+        }
+        if let Some(p) = perf
+            && read > 0
+        {
+            p.add(perf::Part::Scan, started.elapsed(), read);
+        }
     }
 
     fn render_frame_post(&self, host: &mut dyn ClientHost, _: &mut RenderFramePostEvent) {
@@ -220,116 +371,72 @@ impl Hooks for Meridian {
             if st.dimension != cam.dimension {
                 st.dimension = cam.dimension.clone();
                 st.scanner.reset();
+                st.tiles.clear(host);
             }
         }
-        let gui = host.gui_scale().unwrap_or(2).max(1) as usize;
-        let rotate = host.setting_bool(setting::ROTATE).unwrap_or(true);
-        let circle = host.setting_bool(setting::CIRCLE).unwrap_or(false);
-        let smooth = host.setting_bool(setting::SMOOTH).unwrap_or(false);
-        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1), gui, st.gui_size, MAX_SIDE);
-        let px = (side * gui).min(MAX_SIDE);
+        let gui = gui_scale(host);
         let (x, z, yaw) = st.player;
 
         // the minimap: always drawn, turns with the player when Rotate is on
+        let rotate = host.setting_bool(setting::ROTATE).unwrap_or(true);
+        let circle = host.setting_bool(setting::CIRCLE).unwrap_or(false);
+        let smooth = host.setting_bool(setting::SMOOTH).unwrap_or(true);
+        let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1), gui, st.gui_size, MAX_SIDE);
+        let px = (side * gui).min(MAX_SIDE);
         let scale = MINI_SCALES[st.mini_step] * gui as f64;
         let view = if rotate { View::facing(x, z, scale, yaw as f64) } else { View::north_up(x, z, scale) };
-        let flags = rotate as u32 | (circle as u32) << 1 | (smooth as u32) << 2;
         let sig = Drawn {
             version: st.stores.get(&st.dimension).map_or(0, MapStore::version),
             x: quantise(x),
             z: quantise(z),
             scale: quantise(scale),
             heading: if rotate { quantise(yaw as f64) } else { 0 },
-            size: (px, px),
-            flags,
+            size: px,
+            flags: rotate as u32 | (circle as u32) << 1 | (smooth as u32) << 2,
             valid: true,
         };
         if sig != st.mini_drawn || !st.mini.made {
+            let started = Instant::now();
             let opts = Options {
                 shape: if circle { Shape::Circle } else { Shape::Square },
                 unknown: color::pack(0, 0, 0, 90),
-                supersample: smooth,
+                // a turning map samples each pixel four times, so block edges don't crawl as it turns
+                supersample: smooth && rotate,
             };
             let mut pixels = vec![0u32; px * px];
             if let Some(store) = st.stores.get(&st.dimension) {
                 render(store, &view, px, px, &opts, &mut pixels);
             }
-            // the player's mark in the middle: an arrow that points where the map's up is (the heading), or at the
-            // yaw when the map keeps north up
-            let angle = if rotate { 0.0 } else { (yaw as f64 + 180.0).to_radians() };
-            let c = px as f64 / 2.0;
-            draw_arrow(
-                &mut pixels,
-                px,
-                px,
-                &Arrow {
-                    x: c,
-                    y: c,
-                    angle,
-                    size: 3.0 * gui as f64,
-                    fill: color::pack(255, 255, 255, 255),
-                    edge: color::pack(0, 0, 0, 255),
-                },
-            );
             let State { mini, .. } = &mut *st;
             mini.upload(host, MINI_TEX, px, px, &pixels);
             st.mini_drawn = sig;
+            if let Some(p) = &mut st.perf {
+                p.add(perf::Part::Minimap, started.elapsed(), 1);
+            }
         }
 
-        // the big map, only while its screen is open
-        if st.map_open {
-            let (sw, sh) = st.map_size;
-            // what the minimap's texture takes of the budget stays; the map gets the rest
-            let room = TEXEL_BUDGET.saturating_sub(px * px);
-            let (texel, (tw, th), strips) = map_layout(sw, sh, gui, room, MAX_SIDE);
-            let (size_w, size_h) = (sw as f64, sh as f64);
-            let player = (x, z);
-            let moved = st.camera.tick(dt, player, (size_w, size_h));
-            let cam = st.camera;
-            // the camera keeps its scale in GUI pixels per block: the texture has `gui / texel` texels per GUI pixel
-            let tscale = cam.scale * gui as f64 / texel as f64;
-            let view = View::north_up(cam.x, cam.z, tscale);
-            let sig = Drawn {
-                version: st.stores.get(&st.dimension).map_or(0, MapStore::version),
-                x: quantise(cam.x),
-                z: quantise(cam.z),
-                scale: quantise(tscale),
-                heading: quantise(yaw as f64),
-                size: (tw, th),
-                flags: 0,
-                valid: true,
-            };
-            let _ = moved;
-            if sig != st.map_drawn || st.map.is_empty() {
-                let opts = Options { unknown: color::pack(14, 14, 18, 255), ..Options::default() };
-                let mut pixels = vec![0u32; tw * th];
-                if let Some(store) = st.stores.get(&st.dimension) {
-                    render(store, &view, tw, th, &opts, &mut pixels);
+        // the big map's tiles: what the map redrew goes to the tiles that show it, then the view's tiles are made
+        let State { stores, dimension, tiles, camera, map_open, map_size, perf, .. } = &mut *st;
+        let Some(store) = stores.get_mut(dimension.as_str()) else { return };
+        let changed = store.take_changed();
+        tiles.update(host, store, &changed);
+        if *map_open {
+            camera.tick(dt, (x, z), (map_size.0 as f64, map_size.1 as f64));
+            let frame = MapFrame::new(camera, *map_size, gui);
+            let needed = frame.needed();
+            let started = Instant::now();
+            let made = tiles.prepare(host, store, &needed, TILES_PER_FRAME);
+            if let Some(p) = perf
+                && made > 0
+            {
+                p.add(perf::Part::Tile, started.elapsed(), made as u32);
+            }
+            for key in &needed {
+                if !tiles.is_resident(*key)
+                    && let Some((parent, _)) = stand_in(tiles, *key)
+                {
+                    tiles.touch(parent);
                 }
-                let (ax, ay) = view.to_screen(x, z, tw as f64, th as f64);
-                draw_arrow(
-                    &mut pixels,
-                    tw,
-                    th,
-                    &Arrow {
-                        x: ax,
-                        y: ay,
-                        angle: (yaw as f64 + 180.0).to_radians(),
-                        size: 4.0 * gui as f64 / texel as f64 + 2.0,
-                        fill: color::pack(255, 255, 255, 255),
-                        edge: color::pack(0, 0, 0, 255),
-                    },
-                );
-                let State { map, .. } = &mut *st;
-                map.resize_with(strips.len(), Texture::default);
-                for (i, &(x0, w)) in strips.iter().enumerate() {
-                    let strip: Vec<u32> =
-                        (0..th).flat_map(|y| pixels[y * tw + x0..y * tw + x0 + w].iter().copied()).collect();
-                    map[i].upload(host, &format!("meridian:map{i}"), w, th, &strip);
-                }
-                st.map_strips = strips;
-                st.map_picture = (tw, th);
-                st.map_drawn = sig;
             }
         }
     }
@@ -341,12 +448,31 @@ impl Hooks for Meridian {
         if !st.in_world || !st.mini.made || event.gui_hidden || host.mod_screen().is_some() {
             return;
         }
-        let gui = host.gui_scale().unwrap_or(2).max(1) as usize;
+        let gui = gui_scale(host);
         let side = mini_side(host.setting_choice(setting::SIZE).unwrap_or(1), gui, st.gui_size, MAX_SIDE) as f32;
+        let rotate = host.setting_bool(setting::ROTATE).unwrap_or(true);
+        let circle = host.setting_bool(setting::CIRCLE).unwrap_or(false);
         let (x, y) = (gw - side - 6.0, 6.0);
         let (tw, th) = st.mini.size;
-        event.batch.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
+        if !circle {
+            event.batch.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
+        }
         event.batch.sprite(MINI_TEX, [0.0, 0.0, tw as f32, th as f32], [x, y, side, side], None);
+        let (cx, cy) = (x + side / 2.0, y + side / 2.0);
+        let yaw = st.player.2;
+        let angle = if rotate { 0.0 } else { (yaw + 180.0).to_radians() };
+        draw_pointer(&mut *event.batch, Pointer { x: cx, y: cy, angle, size: 4.5 });
+        if rotate {
+            // north on the turning map: an N on its rim
+            let a = (yaw + 180.0).to_radians();
+            let (dx, dy) = (-a.sin(), -a.cos());
+            let reach = side / 2.0 - 5.0;
+            let k = if circle { reach } else { reach / dx.abs().max(dy.abs()) };
+            let (nx, ny) = (cx + dx * k, cy + dy * k);
+            disc(&mut *event.batch, nx, ny, 5.0, 0xB0101114);
+            let w = event.batch.text_width("N");
+            event.batch.text("N", [nx - w / 2.0 + 0.5, ny - 3.5], 0xFFFFFFFF, false);
+        }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
@@ -357,34 +483,22 @@ impl Hooks for Meridian {
         let [w, h] = event.draw.size();
         st.map_size = (w, h);
         st.mouse = (event.screen.mouse[0], event.screen.mouse[1]);
-        let (tw, th) = st.map_picture;
-        if !st.map.is_empty() && st.map.iter().all(|t| t.made) {
-            // the strips side by side, stretched to the screen
-            let kx = w / tw.max(1) as f32;
-            for (i, &(x0, sw)) in st.map_strips.iter().enumerate() {
-                let name = format!("meridian:map{i}");
-                event.draw.sprite(
-                    &name,
-                    [0.0, 0.0, sw as f32, th as f32],
-                    [x0 as f32 * kx, 0.0, sw as f32 * kx, h],
-                    None,
-                );
+        let frame = MapFrame::new(&st.camera, (w, h), gui_scale(host));
+        event.draw.fill([0.0, 0.0, w, h], UNKNOWN);
+        // a hair inside the tile's edge: its last texel column is never sampled past, where the texture wraps
+        let full = [0.0, 0.0, TILE as f32 - EDGE, TILE as f32 - EDGE];
+        for key in frame.needed() {
+            if st.tiles.is_resident(key) {
+                event.draw.sprite(&st.tiles.name(key), full, frame.rect(key), None);
+            } else if let Some((parent, [x, y, w, h])) = stand_in(&st.tiles, key) {
+                event.draw.sprite(&st.tiles.name(parent), [x, y, w - EDGE, h - EDGE], frame.rect(key), None);
             }
-        } else {
-            event.draw.fill([0.0, 0.0, w, h], 0xFF0E0E12);
         }
-        // coordinates under the cursor, the player's position and the zoom
-        let cam = st.camera;
-        let (wx, wz) = cam.view().to_world(st.mouse.0 as f64, st.mouse.1 as f64, w as f64, h as f64);
-        let (px, pz, _) = st.player;
-        let line = format!(
-            "{}, {}    you {}, {}    {}",
-            wx.floor() as i64,
-            wz.floor() as i64,
-            px.floor() as i64,
-            pz.floor() as i64,
-            zoom_label(cam.target_scale())
-        );
+        let (px, pz, yaw) = st.player;
+        let (ax, ay) = frame.to_screen(px, pz);
+        let angle = (yaw + 180.0).to_radians();
+        draw_pointer(&mut *event.draw, Pointer { x: ax as f32, y: ay as f32, angle, size: 5.5 });
+        let line = status_line(host, &st, &frame);
         event.draw.fill([0.0, h - 14.0, w, 14.0], 0x90000000);
         event.draw.text(&line, [6.0, h - 12.0], 0xFFE8E8E8, true);
     }
@@ -450,6 +564,10 @@ impl Hooks for Meridian {
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         if host.mod_screen() != Some(ID) {
+            return Flow::Continue;
+        }
+        // Escape closes the map as it closes any screen: the game handles it
+        if event.key == "key.keyboard.escape" {
             return Flow::Continue;
         }
         let Ok(mut st) = self.state.try_lock() else { return Flow::Cancel };

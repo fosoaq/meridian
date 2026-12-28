@@ -161,18 +161,22 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
         if t >= 1.0 { filtered } else { color::mix(near(wx, wz), filtered, t) }
     };
 
-    for py in 0..h {
-        for px in 0..w {
+    // the world under the corner of pixel (0, 0); each pixel right or down is one step further
+    let (ox, oz) = view.to_world(0.0, 0.0, wf, hf);
+    let paint = |y0: usize, band: &mut [Rgba]| {
+        for (i, slot) in band.iter_mut().enumerate() {
+            let (px, py) = (i % w, y0 + i / w);
             let mut edge = 1.0f32;
             if opts.shape == Shape::Circle {
                 let d = ((px as f64 + 0.5 - cx0).powi(2) + (py as f64 + 0.5 - cy0).powi(2)).sqrt();
                 if d > radius + 0.5 {
-                    out[py * w + px] = CLEAR;
+                    *slot = CLEAR;
                     continue;
                 }
                 edge = ((radius + 0.5 - d) as f32).clamp(0.0, 1.0);
             }
-            let (wx0, wz0) = view.to_world(px as f64, py as f64, wf, hf);
+            let (fx, fy) = (px as f64, py as f64);
+            let (wx0, wz0) = (ox + fx * row_step.0 + fy * col_step.0, oz + fx * row_step.1 + fy * col_step.1);
             let mut acc = [0u32; 4];
             for &(ox, oy) in offsets {
                 let c = sample(wx0 + ox * row_step.0 + oy * col_step.0, wz0 + ox * row_step.1 + oy * col_step.1);
@@ -191,15 +195,25 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
                 _ => CLEAR,
             };
             if edge < 1.0 {
-                px_out = color::pack(
-                    color::rgb(px_out)[0],
-                    color::rgb(px_out)[1],
-                    color::rgb(px_out)[2],
-                    (color::alpha(px_out) as f32 * edge) as u8,
-                );
+                let [r, g, b] = color::rgb(px_out);
+                px_out = color::pack(r, g, b, (color::alpha(px_out) as f32 * edge) as u8);
             }
-            out[py * w + px] = px_out;
+            *slot = px_out;
         }
+    };
+    // a big picture is drawn in bands of rows on several threads: a turning minimap is drawn every frame
+    let work = w * h * offsets.len();
+    let threads = if work >= 60_000 { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) } else { 1 };
+    if threads <= 1 {
+        paint(0, out);
+    } else {
+        let rows = h.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (i, band) in out.chunks_mut(rows * w).enumerate() {
+                let paint = &paint;
+                s.spawn(move || paint(i * rows, band));
+            }
+        });
     }
 }
 
@@ -249,67 +263,6 @@ fn render_axis_aligned(
     }
 }
 
-/// An arrow (a filled triangle) pointing along `angle` (radians; 0 is up, clockwise), its tip `size` pixels from
-/// `(x, y)`.
-#[derive(Clone, Copy, Debug)]
-pub struct Arrow {
-    pub x: f64,
-    pub y: f64,
-    pub angle: f64,
-    pub size: f64,
-    pub fill: Rgba,
-    pub edge: Rgba,
-}
-
-/// Draws `arrow` over what is in `out` (`w * h` pixels); nothing leaves the picture.
-pub fn draw_arrow(out: &mut [Rgba], w: usize, h: usize, arrow: &Arrow) {
-    let Arrow { x, y, angle, size, fill, edge } = *arrow;
-    let (s, c) = angle.sin_cos();
-    let rot = |px: f64, py: f64| (x + px * c - py * s, y + px * s + py * c);
-    let tip = rot(0.0, -size);
-    let left = rot(-size * 0.7, size * 0.8);
-    let notch = rot(0.0, size * 0.4);
-    let right = rot(size * 0.7, size * 0.8);
-    let tri = [tip, left, notch, right];
-    let (min_x, max_x) = (x - size * 1.5, x + size * 1.5);
-    let (min_y, max_y) = (y - size * 1.5, y + size * 1.5);
-    let inside = |px: f64, py: f64, shrink: f64| -> bool {
-        // even-odd test against the four-point arrow, grown or shrunk about its centre
-        let cx = (tip.0 + left.0 + right.0) / 3.0;
-        let cy = (tip.1 + left.1 + right.1) / 3.0;
-        let pts: Vec<(f64, f64)> = tri
-            .iter()
-            .map(|&(tx, ty)| {
-                let (dx, dy) = (tx - cx, ty - cy);
-                let l = dx.hypot(dy).max(1e-9);
-                (cx + dx + dx / l * shrink, cy + dy + dy / l * shrink)
-            })
-            .collect();
-        let mut hit = false;
-        let mut j = pts.len() - 1;
-        for i in 0..pts.len() {
-            let ((xi, yi), (xj, yj)) = (pts[i], pts[j]);
-            if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
-                hit = !hit;
-            }
-            j = i;
-        }
-        hit
-    };
-    for py in (min_y.floor().max(0.0) as usize)..(max_y.ceil().min(h as f64) as usize) {
-        for px in (min_x.floor().max(0.0) as usize)..(max_x.ceil().min(w as f64) as usize) {
-            let (fx, fy) = (px as f64 + 0.5, py as f64 + 0.5);
-            if inside(fx, fy, 1.0) {
-                if inside(fx, fy, -1.0) {
-                    out[py * w + px] = fill;
-                } else {
-                    out[py * w + px] = edge;
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,7 +270,7 @@ mod tests {
     use crate::store::Column;
 
     fn solid(c: Rgba) -> Vec<Column> {
-        vec![Column { height: 64, color: c, water: true }; 256]
+        vec![Column { height: 64, color: c, glow: true, ..Column::UNKNOWN }; 256]
     }
 
     const RED: Rgba = pack(255, 0, 0, 255);
@@ -382,7 +335,7 @@ mod tests {
                 Column {
                     height: 64,
                     color: if on { pack(40, 120, 40, 255) } else { pack(80, 160, 80, 255) },
-                    water: false,
+                    ..Column::UNKNOWN
                 }
             })
             .collect();
@@ -447,17 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn the_arrow_stays_inside_the_picture_and_marks_its_middle() {
-        let mut out = vec![CLEAR; 20 * 20];
-        let white = pack(255, 255, 255, 255);
-        let black = pack(0, 0, 0, 255);
-        draw_arrow(&mut out, 20, 20, &Arrow { x: 10.0, y: 10.0, angle: 0.0, size: 6.0, fill: white, edge: black });
-        assert_eq!(out[10 * 20 + 10], white);
-        // an arrow centred past the corner draws what fits and does not panic
-        draw_arrow(&mut out, 20, 20, &Arrow { x: 0.0, y: 0.0, angle: 1.0, size: 8.0, fill: white, edge: white });
-    }
-
-    #[test]
     #[ignore = "timing: cargo test --release -- --ignored --nocapture"]
     fn timing_of_a_turning_minimap_and_a_full_screen_map() {
         let mut s = MapStore::new();
@@ -467,7 +409,7 @@ mod tests {
                     .map(|i| Column {
                         height: 60 + ((i * 7 + cx * 3 + cz * 5) % 9) as i16,
                         color: pack(60 + (i % 90) as u8, 120, 60, 255),
-                        water: false,
+                        ..Column::UNKNOWN
                     })
                     .collect();
                 s.set_chunk(cx, cz, &cols);

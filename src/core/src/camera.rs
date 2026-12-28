@@ -8,8 +8,6 @@ pub const ZOOM_MIN: f64 = 1.0 / 16.0;
 pub const ZOOM_MAX: f64 = 16.0;
 /// What one wheel notch multiplies the zoom by: any zoom between the ends can be reached, none is a step.
 pub const NOTCH: f64 = 1.22;
-/// The zoom the map opens at: 1 pixel per block.
-const START: f64 = 1.0;
 
 /// How quickly the zoom eases, per second (the picture covers ~63% of the way in `1 / EASE` seconds).
 const EASE: f64 = 11.0;
@@ -33,8 +31,10 @@ pub struct Camera {
 }
 
 impl Camera {
-    pub fn new(x: f64, z: f64) -> Camera {
-        Camera { x, z, scale: START, target: START, anchor: None, velocity: (0.0, 0.0), dragging: false, follow: true }
+    /// A camera over `(x, z)` at `scale` pixels per block, following the player.
+    pub fn new(x: f64, z: f64, scale: f64) -> Camera {
+        let scale = scale.clamp(ZOOM_MIN, ZOOM_MAX);
+        Camera { x, z, scale, target: scale, anchor: None, velocity: (0.0, 0.0), dragging: false, follow: true }
     }
 
     pub fn view(&self) -> View {
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn the_block_under_the_cursor_stays_put_through_a_zoom() {
-        let mut c = Camera::new(100.0, 100.0);
+        let mut c = Camera::new(100.0, 100.0, 1.0);
         c.follow = false;
         let (mx, my) = (600.0, 150.0);
         let before = c.view().to_world(mx, my, SIZE.0, SIZE.1);
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn zoom_stops_at_both_ends() {
-        let mut c = Camera::new(0.0, 0.0);
+        let mut c = Camera::new(0.0, 0.0, 1.0);
         c.zoom(100.0, 0.0, 0.0, SIZE.0, SIZE.1);
         settle(&mut c, (0.0, 0.0));
         assert_eq!(c.scale, ZOOM_MAX);
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn dragging_moves_the_map_with_the_cursor_and_stops_following() {
-        let mut c = Camera::new(0.0, 0.0);
+        let mut c = Camera::new(0.0, 0.0, 1.0);
         c.drag(40.0, 0.0, 1.0 / 60.0); // cursor moved right: the world moves right, the camera left
         assert!(c.x < 0.0);
         assert!(!c.follow);
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn a_throw_drifts_and_then_stops() {
-        let mut c = Camera::new(0.0, 0.0);
+        let mut c = Camera::new(0.0, 0.0, 1.0);
         for _ in 0..5 {
             c.drag(30.0, 0.0, 1.0 / 60.0);
         }
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn recentre_glides_to_the_player() {
-        let mut c = Camera::new(500.0, 500.0);
+        let mut c = Camera::new(500.0, 500.0, 1.0);
         c.pan_blocks(300.0, 0.0);
         c.recentre();
         settle(&mut c, (500.0, 500.0));
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn following_tracks_a_moving_player() {
-        let mut c = Camera::new(0.0, 0.0);
+        let mut c = Camera::new(0.0, 0.0, 1.0);
         let mut p = (0.0, 0.0);
         for _ in 0..120 {
             p.0 += 0.3;

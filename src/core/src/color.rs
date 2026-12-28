@@ -46,18 +46,6 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     pack(l(ar, br), l(ag, bg), l(ab, bb), alpha(a))
 }
 
-/// What the sea looks like from above: the water's own colour (the game's biome tint of it) laid over the floor
-/// `depth` blocks down. Shallows are clear, so the sand or the weeds under them show; the deeper, the more of the
-/// water's colour and the darker it gets, down to a deep navy. Most of the vanilla tint's brightness is taken off, or
-/// every ocean would look like a swimming pool.
-pub fn sea(floor: Rgba, water: Rgba, depth: i32) -> Rgba {
-    let d = depth.max(0) as f32;
-    let cover = 0.4 + 0.56 * (1.0 - (-d / 6.0).exp());
-    let tint = scale(water, 0.72);
-    let seen = mix(scale(floor, 0.85), tint, cover);
-    scale(seen, 1.0 - 0.5 * (1.0 - (-d / 22.0).exp()))
-}
-
 /// The mean of up to four colours that are not clear, weighted equally; clear when none is opaque.
 pub fn average4(cs: [Rgba; 4]) -> Rgba {
     let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
@@ -76,19 +64,41 @@ pub fn average4(cs: [Rgba; 4]) -> Rgba {
     }
 }
 
-/// The mean colour of an RGBA8 texture's visible pixels (a block's top face): clear pixels (holes in leaves,
-/// glass) do not count, and a texture that is all holes gives `None`.
+/// The mean colour of an RGBA8 texture's visible pixels (a block's top face), with the mean opacity of those pixels
+/// in alpha: holes (leaves, glass, a flower's background) do not count, and a texture that is all holes gives `None`.
+/// Water's texture is see-through all over, so its alpha says how much of the floor shows through it.
 pub fn average_texture(rgba: &[u8]) -> Option<Rgba> {
-    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for px in rgba.as_chunks::<4>().0 {
-        if px[3] >= 32 {
+        if px[3] > 10 {
             r += px[0] as u64;
             g += px[1] as u64;
             b += px[2] as u64;
+            a += px[3] as u64;
             n += 1;
         }
     }
-    Some(pack(r.checked_div(n)? as u8, g.checked_div(n)? as u8, b.checked_div(n)? as u8, 255))
+    let mean = |v: u64| v.checked_div(n).map(|m| m as u8);
+    Some(pack(mean(r)?, mean(g)?, mean(b)?, mean(a)?))
+}
+
+/// How much of a texture is not a hole, 0 to 255: a carpet of leaves covers part of the ground it lies on.
+pub fn coverage(rgba: &[u8]) -> u8 {
+    let px = rgba.as_chunks::<4>().0;
+    let solid = px.iter().filter(|p| p[3] > 10).count();
+    (solid * 255).checked_div(px.len()).unwrap_or(0) as u8
+}
+
+/// The same colour, opaque.
+pub const fn opaque(c: Rgba) -> Rgba {
+    c | 0xff00_0000
+}
+
+/// Channels times their own factors (light of a colour other than white), clamped; alpha kept.
+pub fn scale3(c: Rgba, k: [f32; 3]) -> Rgba {
+    let [r, g, b] = rgb(c);
+    let f = |v: u8, k: f32| (v as f32 * k + 0.5).clamp(0.0, 255.0) as u8;
+    pack(f(r, k[0]), f(g, k[1]), f(b, k[2]), alpha(c))
 }
 
 #[cfg(test)]
@@ -106,6 +116,9 @@ mod tests {
         let px = [200, 0, 0, 255, 0, 0, 100, 255, 255, 255, 255, 0];
         assert_eq!(average_texture(&px), Some(pack(100, 0, 50, 255)));
         assert_eq!(average_texture(&[9, 9, 9, 0]), None);
+        assert_eq!(coverage(&px), 170);
+        // a see-through texture keeps how see-through it is
+        assert_eq!(average_texture(&[100, 100, 100, 180, 50, 50, 50, 160]), Some(pack(75, 75, 75, 170)));
     }
 
     #[test]
@@ -122,15 +135,5 @@ mod tests {
         assert_eq!(multiply(c, from_rgb24(0xFFFFFF)), c);
         assert_eq!(mix(c, pack(0, 0, 0, 255), 0.0), c);
         assert_eq!(mix(c, pack(0, 0, 0, 255), 1.0), pack(0, 0, 0, 255));
-    }
-
-    #[test]
-    fn the_sea_darkens_with_depth_and_clear_shallows_show_the_floor() {
-        let (sand, water) = (pack(220, 205, 160, 255), pack(69, 173, 242, 255));
-        let lum = |c: Rgba| rgb(c).iter().map(|&v| v as u32).sum::<u32>();
-        let (a, b, c) = (sea(sand, water, 1), sea(sand, water, 8), sea(sand, water, 40));
-        assert!(lum(a) > lum(b) && lum(b) > lum(c), "deeper is darker");
-        assert!(rgb(a)[0] > rgb(a)[2] / 2, "a block deep still shows the sand's warmth");
-        assert!(rgb(c)[2] > rgb(c)[0] * 2, "the deep is blue");
     }
 }
