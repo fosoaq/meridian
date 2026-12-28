@@ -35,8 +35,15 @@ const MAX_SIDE: usize = 4096;
 const SAVED_PER_TICK: usize = 8;
 /// New map tiles made in one frame at most: the rest come over the next frames, a coarser tile standing in.
 const TILES_PER_FRAME: usize = 6;
-/// How far inside a tile's far edges it is sampled, in texels (see `screen_render_post`).
-const EDGE: f32 = 1.0 / 256.0;
+/// How far inside its edges a texture is sampled, in texels. Its addressing repeats: an edge that falls exactly on a
+/// pixel's centre can read a hair past the texture and wrap to the far side, a one-pixel line of the far edge's
+/// colours (or a dark seam) flickering in at some zooms.
+const EDGE: f32 = 1.0 / 32.0;
+
+/// The part `[x, y, w, h]` of a texture, a hair inside its edges.
+fn inside([x, y, w, h]: [f32; 4]) -> [f32; 4] {
+    [x + EDGE, y + EDGE, w - 2.0 * EDGE, h - 2.0 * EDGE]
+}
 /// The zoom the map opens at the first time, in GUI pixels per block.
 const MAP_ZOOM: f64 = 2.0;
 
@@ -124,6 +131,8 @@ struct State {
     /// The size of the game's GUI in GUI pixels, as the last HUD frame saw it.
     gui_size: (f32, f32),
     perf: Option<perf::Perf>,
+    /// Which world the map is of (`world_key`): another one starts from nothing.
+    world: String,
 }
 
 impl Default for State {
@@ -152,7 +161,35 @@ impl Default for State {
             close: false,
             gui_size: (854.0, 480.0),
             perf: perf::Perf::from_env(),
+            world: String::new(),
         }
+    }
+}
+
+impl State {
+    /// Drops everything the map knows of the world it showed: another world (or none) is open now.
+    fn forget_world(&mut self, host: &mut dyn ClientHost) {
+        self.stores.clear();
+        self.scanner.reset();
+        self.tints = scan::Tints::default();
+        self.save = None;
+        self.save_dimension.clear();
+        self.dimension.clear();
+        self.mini_drawn = Drawn::default();
+        self.map_open = false;
+        if !self.tiles.is_empty() {
+            self.tiles.clear(host);
+        }
+        self.world.clear();
+    }
+}
+
+/// The world this window shows, as a name: a single player's save folder, else the server's address.
+fn world_key(host: &dyn ClientHost) -> String {
+    match host.client_session().client_server() {
+        Some(s) if s.integrated_local => format!("local:{}", s.save_folder.unwrap_or_default()),
+        Some(s) => format!("server:{}", s.address.or(s.name).unwrap_or_default()),
+        None => String::new(),
     }
 }
 
@@ -297,13 +334,16 @@ impl Hooks for Meridian {
         let mut st = self.state.lock().unwrap();
         st.in_world = host.local_player().is_some();
         if !st.in_world {
-            st.map_open = false;
-            st.save = None;
-            st.save_dimension.clear();
-            if !st.tiles.is_empty() {
-                st.tiles.clear(host);
+            if !st.world.is_empty() || !st.stores.is_empty() {
+                st.forget_world(host);
             }
             return;
+        }
+        // another world without passing the title screen (a server sending the player on): start again
+        let world = world_key(host);
+        if st.world != world {
+            st.forget_world(host);
+            st.world = world;
         }
         if st.close {
             st.close = false;
@@ -457,7 +497,7 @@ impl Hooks for Meridian {
         if !circle {
             event.batch.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
         }
-        event.batch.sprite(MINI_TEX, [0.0, 0.0, tw as f32, th as f32], [x, y, side, side], None);
+        event.batch.sprite(MINI_TEX, inside([0.0, 0.0, tw as f32, th as f32]), [x, y, side, side], None);
         let (cx, cy) = (x + side / 2.0, y + side / 2.0);
         let yaw = st.player.2;
         let angle = if rotate { 0.0 } else { (yaw + 180.0).to_radians() };
@@ -485,13 +525,12 @@ impl Hooks for Meridian {
         st.mouse = (event.screen.mouse[0], event.screen.mouse[1]);
         let frame = MapFrame::new(&st.camera, (w, h), gui_scale(host));
         event.draw.fill([0.0, 0.0, w, h], UNKNOWN);
-        // a hair inside the tile's edge: its last texel column is never sampled past, where the texture wraps
-        let full = [0.0, 0.0, TILE as f32 - EDGE, TILE as f32 - EDGE];
+        let full = inside([0.0, 0.0, TILE as f32, TILE as f32]);
         for key in frame.needed() {
             if st.tiles.is_resident(key) {
                 event.draw.sprite(&st.tiles.name(key), full, frame.rect(key), None);
-            } else if let Some((parent, [x, y, w, h])) = stand_in(&st.tiles, key) {
-                event.draw.sprite(&st.tiles.name(parent), [x, y, w - EDGE, h - EDGE], frame.rect(key), None);
+            } else if let Some((parent, part)) = stand_in(&st.tiles, key) {
+                event.draw.sprite(&st.tiles.name(parent), inside(part), frame.rect(key), None);
             }
         }
         let (px, pz, yaw) = st.player;
