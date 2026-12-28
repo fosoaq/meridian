@@ -22,3 +22,13 @@ It is written from scratch and uses only the public mod API.
 Built in Rust with no dependencies outside the SDK: the part that does not need the game is the crate
 `src/core` (`cargo test --manifest-path src/core/Cargo.toml`). Setting `MERIDIAN_PERF` in the game's environment
 prints what the map costs every five seconds.
+
+## Licence
+
+Copyright © 2026 fosoaq.
+
+Meridian is free software: you can redistribute it and/or modify it under the terms of the GNU Lesser General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) (the LGPL) and
+[LICENSE-GPL-3.0](LICENSE-GPL-3.0) (the GPL it builds on).

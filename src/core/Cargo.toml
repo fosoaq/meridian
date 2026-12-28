@@ -2,7 +2,7 @@
 name = "meridian-core"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "LGPL-3.0-or-later"
 publish = false
 description = "The part of Meridian that runs without the game: map tiles, shading, camera, rendering to pixels."
 
