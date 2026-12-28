@@ -14,6 +14,10 @@ It is written from scratch and uses only the public mod API.
   game tints it. A low sun in the north-north-west and a bluish sky light the relief, so every rise of the land draws
   a line. Water lies over its floor like tinted glass: clear in the shallows, where sand and seagrass show, deep blue
   far down. Flowers, snow, fallen leaves and kelp show; short grass, torches and glass are looked through.
+- **Caves and the Nether.** In the Nether, and after a second out of sight of the sky anywhere else, the map turns to
+  a slice of the place you are in: the rooms and tunnels at your height (rock over them is looked through, a lava sea
+  or a lake shows its colour), with the solid rock round them left dark. It goes back to the surface once the sky is
+  in sight. Each slice is remembered on its own.
 - **How it moves.** The world map is made of tiles drawn once and stretched by the GPU: zooming or dragging moves no
   block, it only grows or shrinks. Zoomed out, tiles of averaged blocks take over, so nothing flickers.
 - **What it knows.** Every chunk the game loads around you. In single player, also everything your world's save holds

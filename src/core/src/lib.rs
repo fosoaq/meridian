@@ -11,6 +11,7 @@ pub mod marker;
 pub mod nbt;
 pub mod persist;
 pub mod render;
+pub mod slice;
 pub mod store;
 pub mod tiles;
 pub mod view;

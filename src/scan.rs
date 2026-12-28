@@ -7,6 +7,7 @@ use meridian_core::color::{self, CLEAR, Rgba};
 use meridian_core::{Column, MapStore};
 use mod_api::{BlockState, ChunkDeltaCursor, ClientHost, Heightmap, LevelRef, SurfaceColumn};
 
+use crate::cave;
 use crate::palette::{Kind, Palette};
 
 /// Chunks read per client tick.
@@ -195,6 +196,8 @@ pub struct Scanner {
     queued: HashSet<(i32, i32)>,
     last_read: HashMap<(i32, i32), u64>,
     tick: u64,
+    /// The game's state for each block name a chunk's sections use.
+    ids: HashMap<String, Option<BlockState>>,
 }
 
 impl Scanner {
@@ -228,6 +231,9 @@ impl Scanner {
         palette: &mut Palette,
         tints: &mut Tints,
         dimension: &str,
+        // the store the chunks go to, and the band's top Y when the map is a slice of a place with a roof
+        key: &str,
+        slice: Option<i32>,
         player: (f64, f64, f32),
     ) -> u32 {
         if dimension.is_empty() {
@@ -253,7 +259,7 @@ impl Scanner {
             }
         }
 
-        let store = stores.entry(dimension.to_owned()).or_default();
+        let store = stores.entry(key.to_owned()).or_default();
         let mut read = 0;
         for _ in 0..PER_TICK {
             // the nearest first
@@ -265,7 +271,11 @@ impl Scanner {
             };
             let chunk = self.pending.swap_remove(i);
             self.queued.remove(&chunk);
-            if let Some(columns) = read_chunk(host, palette, store, tints, level, chunk) {
+            let columns = match slice {
+                Some(top) => cave::read_slice(host, palette, store, tints, &mut self.ids, level, chunk, top),
+                None => read_chunk(host, palette, store, tints, level, chunk),
+            };
+            if let Some(columns) = columns {
                 store.set_chunk(chunk.0, chunk.1, &columns);
                 self.last_read.insert(chunk, self.tick);
                 read += 1;
@@ -277,15 +287,15 @@ impl Scanner {
 
 /// The client's world as a column's source: blocks and tints as the game holds them, each tint remembered for
 /// chunks read from a save.
-struct Live<'a> {
-    host: &'a dyn ClientHost,
-    level: LevelRef,
-    tints: &'a mut Tints,
-    x: i32,
-    z: i32,
+pub struct Live<'a> {
+    pub host: &'a dyn ClientHost,
+    pub level: LevelRef,
+    pub tints: &'a mut Tints,
+    pub x: i32,
+    pub z: i32,
     /// The column lies amid its own biome, away from the chunk's edge: the game's tint here is the biome's own,
     /// not blended with a neighbour's (or with no biome, past the loaded world), so it can stand for the biome.
-    pure: bool,
+    pub pure: bool,
 }
 
 impl Source for Live<'_> {

@@ -5,7 +5,9 @@
 //! the minimap, which turns with the player, is drawn on the CPU into one texture. Arrows are triangles, drawn at
 //! the screen's own resolution.
 
+mod cave;
 mod disk;
+mod layer;
 mod palette;
 mod perf;
 mod save;
@@ -119,6 +121,15 @@ struct State {
     /// A server's map kept on disk.
     disk: Option<disk::Disk>,
     dimension: String,
+    /// The name the map shown is kept under (`layer::key`): the dimension, or a slice of it.
+    key: String,
+    layers: layer::Layers,
+    /// The band's top Y when the map is a slice, and the player's eye.
+    band: Option<i32>,
+    eye: [f64; 3],
+    /// When each slice of a dimension was last shown, to drop the oldest.
+    shown: std::collections::HashMap<String, u64>,
+    ticks: u64,
     /// The camera's position and yaw this frame.
     player: (f64, f64, f32),
     in_world: bool,
@@ -153,6 +164,12 @@ impl Default for State {
             save_dimension: String::new(),
             disk: None,
             dimension: String::new(),
+            key: String::new(),
+            layers: layer::Layers::default(),
+            band: None,
+            eye: [0.0; 3],
+            shown: Default::default(),
+            ticks: 0,
             player: (0.0, 0.0, 0.0),
             in_world: false,
             mini_step: 2,
@@ -175,6 +192,30 @@ impl Default for State {
 }
 
 impl State {
+    /// Drops the slices of the dimension shown longest ago, keeping the few latest and the one now shown.
+    fn forget_old_slices(&mut self, keep: &str) {
+        const KEPT: usize = 6;
+        let prefix = format!("{}@", self.dimension);
+        let mut slices: Vec<(u64, String)> = self
+            .stores
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .map(|k| (self.shown.get(k).copied().unwrap_or(0), k.clone()))
+            .collect();
+        if slices.len() <= KEPT {
+            return;
+        }
+        slices.sort();
+        let drop = slices.len() - KEPT;
+        if let Some(disk) = &mut self.disk {
+            disk.flush(&mut self.stores, true);
+        }
+        for (_, k) in slices.into_iter().filter(|(_, k)| k != keep).take(drop) {
+            self.stores.remove(&k);
+            self.shown.remove(&k);
+        }
+    }
+
     /// Drops everything the map knows of the world it showed: another world (or none) is open now.
     fn forget_world(&mut self, host: &mut dyn ClientHost) {
         if let Some(mut disk) = self.disk.take() {
@@ -186,6 +227,10 @@ impl State {
         self.save = None;
         self.save_dimension.clear();
         self.dimension.clear();
+        self.key.clear();
+        self.layers.reset();
+        self.band = None;
+        self.shown.clear();
         self.mini_drawn = Drawn::default();
         self.map_open = false;
         if !self.tiles.is_empty() {
@@ -296,7 +341,7 @@ fn status_line(host: &dyn ClientHost, st: &State, frame: &MapFrame) -> String {
         frame.z + (st.mouse.1 as f64 - frame.h / 2.0) / frame.scale,
     );
     let (bx, bz) = (wx.floor() as i32, wz.floor() as i32);
-    let mut line = match st.stores.get(&st.dimension).and_then(|s| s.column(bx, bz).map(|c| (s, c))) {
+    let mut line = match st.stores.get(&st.key).and_then(|s| s.column(bx, bz).map(|c| (s, c))) {
         Some((store, col)) => {
             let biome = store.biome_name(col.biome);
             let name =
@@ -385,18 +430,38 @@ impl Hooks for Meridian {
         }
         st.map_open = open;
         let started = Instant::now();
-        let State { stores, scanner, palette, tints, save, save_dimension, dimension, player, .. } = &mut *st;
-        let mut read = scanner.tick(host, stores, palette, tints, dimension, *player);
+        let st = &mut *st;
+        st.ticks += 1;
+        if !st.dimension.is_empty() {
+            let band = st.layers.choose(host, &st.dimension, st.eye);
+            let key = layer::key(&st.dimension, band);
+            if key != st.key {
+                st.band = band;
+                st.key = key.clone();
+                st.scanner.reset();
+                st.mini_drawn = Drawn::default();
+                if !st.tiles.is_empty() {
+                    st.tiles.clear(host);
+                }
+                st.forget_old_slices(&key);
+            }
+            let ticks = st.ticks;
+            st.shown.insert(key, ticks);
+        }
+        let State { stores, scanner, palette, tints, save, save_dimension, dimension, key, band, player, .. } =
+            &mut *st;
+        let mut read = scanner.tick(host, stores, palette, tints, dimension, key, *band, *player);
         let here = ((player.0.floor() as i32) >> 4, (player.1.floor() as i32) >> 4);
         // a single player's own world: what its save holds, nearest first, a few chunks a tick
-        if !dimension.is_empty() && *save_dimension != *dimension && scanner.settled() {
+        // a slice has no counterpart in a save yet: only the surface is read from one
+        if band.is_none() && !dimension.is_empty() && *save_dimension != *dimension && scanner.settled() {
             *save_dimension = dimension.clone();
             let centre = ((player.0.floor() as i32) >> 4, (player.1.floor() as i32) >> 4);
             *save = save::own_world(host)
                 .and_then(|w| save::region_dir(&w, dimension))
                 .map(|dir| save::SaveImport::start(dir, centre, tints.places_version));
         }
-        if let Some(import) = save {
+        if let Some(import) = save.as_mut().filter(|_| band.is_none()) {
             import.maybe_again(tints.places_version);
             if !import.finished() {
                 let store = stores.entry(dimension.clone()).or_default();
@@ -406,13 +471,13 @@ impl Hooks for Meridian {
         }
         let st = &mut *st;
         if let Some(disk) = &mut st.disk {
-            if !st.dimension.is_empty() {
-                disk.want(&st.dimension, here.0, here.1, DISK_RADIUS);
+            if !st.key.is_empty() {
+                disk.want(&st.key, here.0, here.1, DISK_RADIUS);
                 if st.map_open {
                     // what the open map shows, however far it was dragged
                     let v = st.camera.view();
                     let half = f64::from(st.map_size.0.max(st.map_size.1)) / (2.0 * v.scale);
-                    disk.want(&st.dimension, (v.x.floor() as i32) >> 4, (v.z.floor() as i32) >> 4, disk::reach(half));
+                    disk.want(&st.key, (v.x.floor() as i32) >> 4, (v.z.floor() as i32) >> 4, disk::reach(half));
                 }
             }
             read += disk.pump(&mut st.stores, here, DISK_PER_TICK) as u32;
@@ -437,6 +502,7 @@ impl Hooks for Meridian {
         st.last_frame = now;
         if let Some(cam) = host.camera() {
             st.player = (cam.position[0], cam.position[2], cam.yaw);
+            st.eye = cam.position;
             if st.dimension != cam.dimension {
                 st.dimension = cam.dimension.clone();
                 st.scanner.reset();
@@ -455,7 +521,7 @@ impl Hooks for Meridian {
         let scale = MINI_SCALES[st.mini_step] * gui as f64;
         let view = if rotate { View::facing(x, z, scale, yaw as f64) } else { View::north_up(x, z, scale) };
         let sig = Drawn {
-            version: st.stores.get(&st.dimension).map_or(0, MapStore::version),
+            version: st.stores.get(&st.key).map_or(0, MapStore::version),
             x: quantise(x),
             z: quantise(z),
             scale: quantise(scale),
@@ -473,7 +539,7 @@ impl Hooks for Meridian {
                 supersample: smooth && rotate,
             };
             let mut pixels = vec![0u32; px * px];
-            if let Some(store) = st.stores.get(&st.dimension) {
+            if let Some(store) = st.stores.get(&st.key) {
                 render(store, &view, px, px, &opts, &mut pixels);
             }
             let State { mini, .. } = &mut *st;
@@ -485,8 +551,8 @@ impl Hooks for Meridian {
         }
 
         // the big map's tiles: what the map redrew goes to the tiles that show it, then the view's tiles are made
-        let State { stores, dimension, tiles, camera, map_open, map_size, perf, .. } = &mut *st;
-        let Some(store) = stores.get_mut(dimension.as_str()) else { return };
+        let State { stores, key, tiles, camera, map_open, map_size, perf, .. } = &mut *st;
+        let Some(store) = stores.get_mut(key.as_str()) else { return };
         let changed = store.take_changed();
         tiles.update(host, store, &changed);
         if *map_open {
