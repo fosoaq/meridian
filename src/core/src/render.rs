@@ -63,60 +63,53 @@ impl Window {
     }
 }
 
-/// Under this many pixels per block the picture is filtered between tile levels.
-const SMOOTH_BELOW: f64 = 0.95;
+/// Zoomed out past this many blocks per pixel the picture is filtered; up to it, every block is a crisp square.
+const FILTER_FROM: f64 = 1.0;
+/// Over this many more blocks per pixel the filter is fully on (the two looks are blended in between, no pop).
+const FILTER_RAMP: f64 = 0.25;
 
-/// One bilinear read of tile `level` at the block position `(wx, wz)`: the four nearest pixels, weighted, as
-/// premultiplied `[r, g, b, a]` sums (unknown pixels weigh nothing, so they never darken the edge of the known map).
-fn bilinear(store: &MapStore, window: &Window, level: usize, wx: f64, wz: f64) -> [f32; 4] {
-    let blocks = (1u32 << level) as f64;
-    let (u, v) = (wx / blocks - 0.5, wz / blocks - 0.5);
-    let (x0, z0) = (u.floor() as i32, v.floor() as i32);
-    let (fx, fz) = ((u - x0 as f64) as f32, (v - z0 as f64) as f32);
+/// The mean colour of the square of `bpp` x `bpp` blocks around `(wx, wz)`, as a box filter over the tile level whose
+/// pixels are the closest to that size without being larger: every block under the pixel counts by the share of it
+/// that lies inside, so a feature keeps its place and its contrast at any zoom, and nothing shimmers. Unknown
+/// pixels weigh nothing, so they never darken the edge of the known map; their share becomes transparency.
+fn box_sample(store: &MapStore, window: &Window, bpp: f64, wx: f64, wz: f64, unknown: Rgba) -> Rgba {
+    let top = crate::store::LEVELS - 1;
+    let level = (bpp.max(1.0).log2().floor() as usize).min(top);
+    let size = (1u32 << level) as f64;
     let side = (CHUNK as usize) >> level;
-    let mut acc = [0.0f32; 4];
-    for (dz, wz_) in [(0, 1.0 - fz), (1, fz)] {
-        for (dx, wx_) in [(0, 1.0 - fx), (1, fx)] {
-            let (mx, mz) = (x0 + dx, z0 + dz);
-            let slot = window.slot(mx.div_euclid(side as i32), mz.div_euclid(side as i32));
-            if slot == NONE {
+    let half = bpp / 2.0;
+    let (u0, u1) = ((wx - half) / size, (wx + half) / size);
+    let (v0, v1) = ((wz - half) / size, (wz + half) / size);
+    let mut acc = [0.0f64; 4];
+    for j in v0.floor() as i32..v1.ceil() as i32 {
+        let wj = (v1.min(j as f64 + 1.0) - v0.max(j as f64)).max(0.0);
+        for i in u0.floor() as i32..u1.ceil() as i32 {
+            let w = wj * (u1.min(i as f64 + 1.0) - u0.max(i as f64)).max(0.0);
+            let slot = window.slot(i.div_euclid(side as i32), j.div_euclid(side as i32));
+            if slot == NONE || w <= 0.0 {
                 continue;
             }
             let c = store.tile(slot).pixels(level)
-                [mz.rem_euclid(side as i32) as usize * side + mx.rem_euclid(side as i32) as usize];
-            let a = color::alpha(c) as f32;
+                [j.rem_euclid(side as i32) as usize * side + i.rem_euclid(side as i32) as usize];
+            let a = color::alpha(c) as f64;
             if a == 0.0 {
                 continue;
             }
-            let w = wx_ * wz_ * a;
             let [r, g, b] = color::rgb(c);
-            acc[0] += r as f32 * w;
-            acc[1] += g as f32 * w;
-            acc[2] += b as f32 * w;
+            let w = w * a;
+            acc[0] += r as f64 * w;
+            acc[1] += g as f64 * w;
+            acc[2] += b as f64 * w;
             acc[3] += w;
         }
     }
-    acc
-}
-
-/// A pixel that covers `blocks_per_pixel` blocks: bilinear on the two tile levels around it, mixed by how far it
-/// lies between them (trilinear), so the map zooms out smoothly with no shimmer and no jumps at the level changes.
-fn smooth_sample(store: &MapStore, window: &Window, blocks_per_pixel: f64, wx: f64, wz: f64, unknown: Rgba) -> Rgba {
-    let top = crate::store::LEVELS - 1;
-    let l = blocks_per_pixel.max(1.0).log2().min(top as f64);
-    let (lo, t) = (l.floor() as usize, (l - l.floor()) as f32);
-    let mut acc = bilinear(store, window, lo, wx, wz);
-    if t > 0.0 && lo < top {
-        let hi = bilinear(store, window, lo + 1, wx, wz);
-        for i in 0..4 {
-            acc[i] = acc[i] * (1.0 - t) + hi[i] * t;
-        }
-    }
-    if acc[3] < 0.5 {
+    let area = (u1 - u0) * (v1 - v0);
+    let alpha = acc[3] / area;
+    if alpha < 0.5 {
         return unknown;
     }
-    let (r, g, b) = (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]);
-    color::pack(r.round() as u8, g.round() as u8, b.round() as u8, acc[3].round().min(255.0) as u8)
+    let to = |v: f64| (v / acc[3]).round().clamp(0.0, 255.0) as u8;
+    color::pack(to(acc[0]), to(acc[1]), to(acc[2]), alpha.round().min(255.0) as u8)
 }
 
 /// Draws `store` as `view` sees it into `out` (`w * h` pixels, row by row from the top left).
@@ -129,9 +122,10 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
     let level = view.level();
     let side = (CHUNK as usize) >> level;
     let (row_step, col_step) = view.steps();
-    // zoomed out, a pixel covers several blocks: nearest sampling would pick one of them and shimmer, so blend
-    // between two tile levels instead; zoomed in, every block stays a crisp square
-    let smooth = view.scale < SMOOTH_BELOW;
+    // zoomed out, a pixel covers several blocks: nearest sampling would pick one of them and shimmer, so average
+    // what it covers instead; zoomed in, every block stays a crisp square
+    let bpp = 1.0 / view.scale;
+    let smooth = bpp > FILTER_FROM;
     if !smooth
         && opts.shape == Shape::Square
         && !opts.supersample
@@ -147,10 +141,7 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
     let offsets: &[(f64, f64)] =
         if opts.supersample { &[(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] } else { &[(0.5, 0.5)] };
 
-    let sample = |wx: f64, wz: f64| -> Rgba {
-        if smooth {
-            return smooth_sample(store, &window, 1.0 / view.scale, wx, wz, opts.unknown);
-        }
+    let near = |wx: f64, wz: f64| -> Rgba {
         let (ix, iz) = (wx.floor() as i32, wz.floor() as i32);
         let (cx, cz) = (ix.div_euclid(CHUNK), iz.div_euclid(CHUNK));
         let slot = window.slot(cx, cz);
@@ -160,6 +151,14 @@ pub fn render(store: &MapStore, view: &View, w: usize, h: usize, opts: &Options,
         let (lx, lz) = ((ix.rem_euclid(CHUNK) as usize) >> level, (iz.rem_euclid(CHUNK) as usize) >> level);
         let c = store.tile(slot).pixels(level)[lz * side + lx];
         if color::alpha(c) == 0 { opts.unknown } else { c }
+    };
+    let sample = |wx: f64, wz: f64| -> Rgba {
+        if !smooth {
+            return near(wx, wz);
+        }
+        let filtered = box_sample(store, &window, bpp, wx, wz, opts.unknown);
+        let t = ((bpp - FILTER_FROM) / FILTER_RAMP) as f32;
+        if t >= 1.0 { filtered } else { color::mix(near(wx, wz), filtered, t) }
     };
 
     for py in 0..h {

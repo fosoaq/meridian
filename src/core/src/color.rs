@@ -46,6 +46,18 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     pack(l(ar, br), l(ag, bg), l(ab, bb), alpha(a))
 }
 
+/// What the sea looks like from above: the water's own colour (the game's biome tint of it) laid over the floor
+/// `depth` blocks down. Shallows are clear, so the sand or the weeds under them show; the deeper, the more of the
+/// water's colour and the darker it gets, down to a deep navy. Most of the vanilla tint's brightness is taken off, or
+/// every ocean would look like a swimming pool.
+pub fn sea(floor: Rgba, water: Rgba, depth: i32) -> Rgba {
+    let d = depth.max(0) as f32;
+    let cover = 0.4 + 0.56 * (1.0 - (-d / 6.0).exp());
+    let tint = scale(water, 0.72);
+    let seen = mix(scale(floor, 0.85), tint, cover);
+    scale(seen, 1.0 - 0.5 * (1.0 - (-d / 22.0).exp()))
+}
+
 /// The mean of up to four colours that are not clear, weighted equally; clear when none is opaque.
 pub fn average4(cs: [Rgba; 4]) -> Rgba {
     let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
@@ -110,5 +122,15 @@ mod tests {
         assert_eq!(multiply(c, from_rgb24(0xFFFFFF)), c);
         assert_eq!(mix(c, pack(0, 0, 0, 255), 0.0), c);
         assert_eq!(mix(c, pack(0, 0, 0, 255), 1.0), pack(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn the_sea_darkens_with_depth_and_clear_shallows_show_the_floor() {
+        let (sand, water) = (pack(220, 205, 160, 255), pack(69, 173, 242, 255));
+        let lum = |c: Rgba| rgb(c).iter().map(|&v| v as u32).sum::<u32>();
+        let (a, b, c) = (sea(sand, water, 1), sea(sand, water, 8), sea(sand, water, 40));
+        assert!(lum(a) > lum(b) && lum(b) > lum(c), "deeper is darker");
+        assert!(rgb(a)[0] > rgb(a)[2] / 2, "a block deep still shows the sand's warmth");
+        assert!(rgb(c)[2] > rgb(c)[0] * 2, "the deep is blue");
     }
 }

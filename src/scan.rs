@@ -125,8 +125,9 @@ fn read_chunk(host: &dyn ClientHost, palette: &mut Palette, (cx, cz): (i32, i32)
             let water = host
                 .block_tint_color(top.block, 0, [x, top.height - 1, z])
                 .map_or(color::from_rgb24(crate::palette::DEFAULT_WATER), color::from_rgb24);
-            let t = 0.45 + 0.5 * (1.0 - (-(depth as f32) / 6.0).exp());
-            out.push(Column { height: top.height as i16, color: color::mix(floor_color, water, t), water: true });
+            // the relief shows the sea floor; the colour is the water laid over it
+            let floor_height = floor.map_or(top.height - depth, |f| f.height);
+            out.push(Column { height: floor_height as i16, color: color::sea(floor_color, water, depth), water: true });
         } else {
             out.push(Column { height: top.height as i16, color: top_color, water: false });
         }

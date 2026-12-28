@@ -440,7 +440,7 @@ impl Hooks for Meridian {
             return Flow::Continue;
         }
         if let Ok(mut st) = self.state.try_lock() {
-            let notches = event.scroll[1].round() as i32;
+            let notches = event.scroll[1];
             let (w, h) = st.map_size;
             let (mx, my) = (event.screen.mouse[0] as f64, event.screen.mouse[1] as f64);
             st.camera.zoom(notches, mx, my, w as f64, h as f64);
@@ -461,11 +461,11 @@ impl Hooks for Meridian {
             "key.keyboard.down" | "key.keyboard.s" => st.camera.pan_blocks(0.0, pan),
             "key.keyboard.equal" | "key.keyboard.kp.add" => {
                 let (w, h) = st.map_size;
-                st.camera.zoom(1, w as f64 / 2.0, h as f64 / 2.0, w as f64, h as f64);
+                st.camera.zoom(2.0, w as f64 / 2.0, h as f64 / 2.0, w as f64, h as f64);
             }
             "key.keyboard.minus" | "key.keyboard.kp.subtract" => {
                 let (w, h) = st.map_size;
-                st.camera.zoom(-1, w as f64 / 2.0, h as f64 / 2.0, w as f64, h as f64);
+                st.camera.zoom(-2.0, w as f64 / 2.0, h as f64 / 2.0, w as f64, h as f64);
             }
             "key.keyboard.space" | "key.keyboard.home" | "key.keyboard.c" => st.camera.recentre(),
             "key.keyboard.m" => st.close = true,
@@ -476,5 +476,6 @@ impl Hooks for Meridian {
 }
 
 fn zoom_label(scale: f64) -> String {
-    if scale >= 1.0 { format!("{scale}x") } else { format!("1/{}x", (1.0 / scale).round() as u32) }
+    let text = if scale >= 1.0 { format!("{scale:.1}") } else { format!("{scale:.2}") };
+    format!("{}x", text.trim_end_matches('0').trim_end_matches('.'))
 }

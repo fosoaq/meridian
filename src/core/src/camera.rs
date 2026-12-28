@@ -1,31 +1,15 @@
-//! The big map's camera: zoom steps that ease and keep the point under the cursor still, dragging with a little
+//! The big map's camera: a continuous zoom that eases and keep the point under the cursor still, dragging with a little
 //! inertia, and a follow mode that glides back to the player. All in block and pixel units, with no game types.
 
 use crate::view::View;
 
-/// Pixels per block the wheel steps through: each notch changes the zoom by a third to a half, so the picture never
-/// jumps. The 3-pixel steps and up are whole numbers, and 1 is the step the map opens at.
-pub const ZOOM_STEPS: [f64; 17] = [
-    1.0 / 16.0,
-    1.0 / 12.0,
-    1.0 / 8.0,
-    1.0 / 6.0,
-    1.0 / 4.0,
-    1.0 / 3.0,
-    1.0 / 2.0,
-    2.0 / 3.0,
-    1.0,
-    1.5,
-    2.0,
-    3.0,
-    4.0,
-    6.0,
-    8.0,
-    12.0,
-    16.0,
-];
-/// The step the map opens at: 1 pixel per block.
-const START: usize = 8;
+/// The zoom range, in GUI pixels per block.
+pub const ZOOM_MIN: f64 = 1.0 / 16.0;
+pub const ZOOM_MAX: f64 = 16.0;
+/// What one wheel notch multiplies the zoom by: any zoom between the ends can be reached, none is a step.
+pub const NOTCH: f64 = 1.22;
+/// The zoom the map opens at: 1 pixel per block.
+const START: f64 = 1.0;
 
 /// How quickly the zoom eases, per second (the picture covers ~63% of the way in `1 / EASE` seconds).
 const EASE: f64 = 11.0;
@@ -38,9 +22,9 @@ const STOP_SPEED: f64 = 0.5;
 pub struct Camera {
     pub x: f64,
     pub z: f64,
-    /// The scale drawn now (eases towards the step the player chose).
+    /// The scale drawn now (eases towards the zoom the player chose).
     pub scale: f64,
-    step: usize,
+    target: f64,
     /// A point of the world held under a screen position while the zoom eases: `(world x, world z, screen x, screen y)`.
     anchor: Option<(f64, f64, f64, f64)>,
     velocity: (f64, f64),
@@ -50,17 +34,7 @@ pub struct Camera {
 
 impl Camera {
     pub fn new(x: f64, z: f64) -> Camera {
-        let step = START;
-        Camera {
-            x,
-            z,
-            scale: ZOOM_STEPS[step],
-            step,
-            anchor: None,
-            velocity: (0.0, 0.0),
-            dragging: false,
-            follow: true,
-        }
+        Camera { x, z, scale: START, target: START, anchor: None, velocity: (0.0, 0.0), dragging: false, follow: true }
     }
 
     pub fn view(&self) -> View {
@@ -68,17 +42,17 @@ impl Camera {
     }
 
     pub fn target_scale(&self) -> f64 {
-        ZOOM_STEPS[self.step]
+        self.target
     }
 
-    /// One wheel notch (`notches` > 0 zooms in) with the cursor at `(mx, my)` of a `w` x `h` picture: the block under
-    /// the cursor stays under it.
-    pub fn zoom(&mut self, notches: i32, mx: f64, my: f64, w: f64, h: f64) {
-        let step = (self.step as i32 + notches).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize;
-        if step == self.step {
+    /// A wheel turn of `notches` (> 0 zooms in; a fraction for a smooth wheel or a trackpad) with the cursor at
+    /// `(mx, my)` of a `w` x `h` picture: the block under the cursor stays under it.
+    pub fn zoom(&mut self, notches: f64, mx: f64, my: f64, w: f64, h: f64) {
+        let target = (self.target * NOTCH.powf(notches)).clamp(ZOOM_MIN, ZOOM_MAX);
+        if target == self.target {
             return;
         }
-        self.step = step;
+        self.target = target;
         let (wx, wz) = self.view().to_world(mx, my, w, h);
         self.anchor = Some((wx, wz, mx, my));
         // zooming with the cursor means the player is looking at something: stop following
@@ -124,11 +98,11 @@ impl Camera {
     pub fn tick(&mut self, dt: f64, player: (f64, f64), _size: (f64, f64)) -> bool {
         let before = (self.x, self.z, self.scale);
         // zoom easing, in log space so in and out feel the same
-        let goal = ZOOM_STEPS[self.step].ln();
+        let goal = self.target.ln();
         let now = self.scale.ln();
         let k = 1.0 - (-EASE * dt).exp();
         let arrived = (goal - now).abs() < 0.002;
-        self.scale = if arrived { ZOOM_STEPS[self.step] } else { (now + (goal - now) * k).exp() };
+        self.scale = if arrived { self.target } else { (now + (goal - now) * k).exp() };
         if let Some((wx, wz, mx, my)) = self.anchor {
             // keep the anchored block under its screen position: x = wx - (mx - w/2) / scale (north up)
             let (w, h) = _size;
@@ -179,25 +153,25 @@ mod tests {
         c.follow = false;
         let (mx, my) = (600.0, 150.0);
         let before = c.view().to_world(mx, my, SIZE.0, SIZE.1);
-        c.zoom(2, mx, my, SIZE.0, SIZE.1);
+        c.zoom(2.0, mx, my, SIZE.0, SIZE.1);
         for _ in 0..30 {
             c.tick(1.0 / 60.0, (0.0, 0.0), SIZE);
             let now = c.view().to_world(mx, my, SIZE.0, SIZE.1);
             assert!((now.0 - before.0).abs() < 1e-6 && (now.1 - before.1).abs() < 1e-6);
         }
         settle(&mut c, (0.0, 0.0));
-        assert_eq!(c.scale, ZOOM_STEPS[START + 2]);
+        assert_eq!(c.scale, NOTCH * NOTCH);
     }
 
     #[test]
     fn zoom_stops_at_both_ends() {
         let mut c = Camera::new(0.0, 0.0);
-        c.zoom(100, 0.0, 0.0, SIZE.0, SIZE.1);
+        c.zoom(100.0, 0.0, 0.0, SIZE.0, SIZE.1);
         settle(&mut c, (0.0, 0.0));
-        assert_eq!(c.scale, 16.0);
-        c.zoom(-100, 0.0, 0.0, SIZE.0, SIZE.1);
+        assert_eq!(c.scale, ZOOM_MAX);
+        c.zoom(-100.0, 0.0, 0.0, SIZE.0, SIZE.1);
         settle(&mut c, (0.0, 0.0));
-        assert_eq!(c.scale, 1.0 / 16.0);
+        assert_eq!(c.scale, ZOOM_MIN);
     }
 
     #[test]
