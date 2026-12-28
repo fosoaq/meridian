@@ -5,6 +5,7 @@
 //! the minimap, which turns with the player, is drawn on the CPU into one texture. Arrows are triangles, drawn at
 //! the screen's own resolution.
 
+mod disk;
 mod palette;
 mod perf;
 mod save;
@@ -33,6 +34,10 @@ const MINI_TEX: &str = "meridian:minimap";
 const MAX_SIDE: usize = 4096;
 /// Chunks of a single player's save turned into map columns per tick, at most.
 const SAVED_PER_TICK: usize = 8;
+/// Chunks read back from the disk put in the map per tick, at most.
+const DISK_PER_TICK: usize = 32;
+/// How far round the player (in chunks) the saved map of a server is read at once.
+const DISK_RADIUS: i32 = 40;
 /// New map tiles made in one frame at most: the rest come over the next frames, a coarser tile standing in.
 const TILES_PER_FRAME: usize = 6;
 /// How far inside its edges a texture is sampled, in texels. Its addressing repeats: an edge that falls exactly on a
@@ -111,6 +116,8 @@ struct State {
     /// A single player's own world, read from its save, and the dimension it is read for.
     save: Option<save::SaveImport>,
     save_dimension: String,
+    /// A server's map kept on disk.
+    disk: Option<disk::Disk>,
     dimension: String,
     /// The camera's position and yaw this frame.
     player: (f64, f64, f32),
@@ -144,6 +151,7 @@ impl Default for State {
             tints: scan::Tints::default(),
             save: None,
             save_dimension: String::new(),
+            disk: None,
             dimension: String::new(),
             player: (0.0, 0.0, 0.0),
             in_world: false,
@@ -169,6 +177,9 @@ impl Default for State {
 impl State {
     /// Drops everything the map knows of the world it showed: another world (or none) is open now.
     fn forget_world(&mut self, host: &mut dyn ClientHost) {
+        if let Some(mut disk) = self.disk.take() {
+            disk.flush(&mut self.stores, true);
+        }
         self.stores.clear();
         self.scanner.reset();
         self.tints = scan::Tints::default();
@@ -343,6 +354,7 @@ impl Hooks for Meridian {
         let world = world_key(host);
         if st.world != world {
             st.forget_world(host);
+            st.disk = disk::Disk::open(&world);
             st.world = world;
         }
         if st.close {
@@ -373,8 +385,9 @@ impl Hooks for Meridian {
         }
         st.map_open = open;
         let started = Instant::now();
-        let State { stores, scanner, palette, tints, save, save_dimension, dimension, player, perf, .. } = &mut *st;
+        let State { stores, scanner, palette, tints, save, save_dimension, dimension, player, .. } = &mut *st;
         let mut read = scanner.tick(host, stores, palette, tints, dimension, *player);
+        let here = ((player.0.floor() as i32) >> 4, (player.1.floor() as i32) >> 4);
         // a single player's own world: what its save holds, nearest first, a few chunks a tick
         if !dimension.is_empty() && *save_dimension != *dimension && scanner.settled() {
             *save_dimension = dimension.clone();
@@ -391,7 +404,23 @@ impl Hooks for Meridian {
                 read += import.pump(host, level, palette, store, tints, |c| scanner.has_read(c), SAVED_PER_TICK);
             }
         }
-        if let Some(p) = perf
+        let st = &mut *st;
+        if let Some(disk) = &mut st.disk {
+            if !st.dimension.is_empty() {
+                disk.want(&st.dimension, here.0, here.1, DISK_RADIUS);
+                if st.map_open {
+                    // what the open map shows, however far it was dragged
+                    let v = st.camera.view();
+                    let half = f64::from(st.map_size.0.max(st.map_size.1)) / (2.0 * v.scale);
+                    disk.want(&st.dimension, (v.x.floor() as i32) >> 4, (v.z.floor() as i32) >> 4, disk::reach(half));
+                }
+            }
+            read += disk.pump(&mut st.stores, here, DISK_PER_TICK) as u32;
+            disk.flush(&mut st.stores, false);
+        } else {
+            disk::forget_changes(&mut st.stores);
+        }
+        if let Some(p) = &mut st.perf
             && read > 0
         {
             p.add(perf::Part::Scan, started.elapsed(), read);

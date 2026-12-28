@@ -87,6 +87,9 @@ pub struct MapStore {
     changed_set: HashSet<(i32, i32)>,
     biomes: Vec<String>,
     biome_index: HashMap<String, u16>,
+    /// Chunks that changed since the last [`MapStore::take_dirty`]: what is not yet kept on disk.
+    dirty: Vec<(i32, i32)>,
+    dirty_set: HashSet<(i32, i32)>,
 }
 
 impl Default for MapStore {
@@ -106,6 +109,8 @@ impl MapStore {
             changed_set: HashSet::new(),
             biomes: vec![String::new()],
             biome_index: HashMap::new(),
+            dirty: Vec::new(),
+            dirty_set: HashSet::new(),
         }
     }
 
@@ -145,6 +150,11 @@ impl MapStore {
         i
     }
 
+    /// Every biome name given a number so far, by number (0 is the empty name).
+    pub fn biome_names(&self) -> &[String] {
+        &self.biomes
+    }
+
     pub fn biome_name(&self, index: u16) -> &str {
         self.biomes.get(index as usize).map_or("", String::as_str)
     }
@@ -173,6 +183,31 @@ impl MapStore {
     /// Stores a chunk's 256 columns (row by row from its north-west corner) and redraws it and the tiles its edge
     /// lights: the one to the south and the one to the east.
     pub fn set_chunk(&mut self, cx: i32, cz: i32, cols: &[Column]) {
+        if self.put(cx, cz, cols) && self.dirty_set.insert((cx, cz)) {
+            self.dirty.push((cx, cz));
+        }
+    }
+
+    /// Like [`MapStore::set_chunk`] for a chunk that comes from the disk: it is not marked as changed, so it is
+    /// not written back. Does nothing where the world already gave the chunk.
+    pub fn load_chunk(&mut self, cx: i32, cz: i32, cols: &[Column]) {
+        if !self.index.contains_key(&(cx, cz)) {
+            self.put(cx, cz, cols);
+        }
+    }
+
+    /// The chunks that changed since the last call, each once, with their columns.
+    pub fn take_dirty(&mut self) -> Vec<(i32, i32)> {
+        self.dirty_set.clear();
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// The 256 columns of a chunk, row by row from its north-west corner.
+    pub fn columns(&self, cx: i32, cz: i32) -> Option<&[Column]> {
+        self.chunk(cx, cz).map(|c| &c.cols[..])
+    }
+
+    fn put(&mut self, cx: i32, cz: i32, cols: &[Column]) -> bool {
         assert_eq!(cols.len(), AREA, "a chunk has 256 columns");
         let slot = match self.index.get(&(cx, cz)) {
             Some(&s) => s,
@@ -184,7 +219,7 @@ impl MapStore {
             }
         };
         if self.slab[slot as usize].cols[..] == *cols {
-            return;
+            return false;
         }
         self.slab[slot as usize].cols.copy_from_slice(cols);
         self.reshade(slot);
@@ -194,6 +229,7 @@ impl MapStore {
             }
         }
         self.version += 1;
+        true
     }
 
     fn reshade(&mut self, slot: u32) {
@@ -296,6 +332,28 @@ mod tests {
             red(&a, 0, 0, 8, 8),
             red(&b, 0, 0, 8, 8)
         );
+    }
+
+    #[test]
+    fn only_what_the_world_gave_is_marked_for_the_disk() {
+        let cols = vec![land(70, pack(100, 100, 100, 255)); AREA];
+        let mut s = MapStore::new();
+        s.set_chunk(0, 0, &cols);
+        s.set_chunk(0, 0, &cols);
+        s.load_chunk(1, 0, &cols);
+        assert_eq!(s.take_dirty(), vec![(0, 0)], "once, and not the one read from disk");
+        assert!(s.take_dirty().is_empty());
+        assert!(s.chunk(1, 0).is_some(), "but it is on the map");
+        assert_eq!(s.columns(1, 0).map(<[Column]>::len), Some(AREA));
+    }
+
+    #[test]
+    fn the_disk_does_not_overwrite_what_the_world_gave() {
+        let (old, new) = (pack(10, 10, 10, 255), pack(200, 200, 200, 255));
+        let mut s = MapStore::new();
+        s.set_chunk(0, 0, &vec![land(70, new); AREA]);
+        s.load_chunk(0, 0, &vec![land(70, old); AREA]);
+        assert_eq!(s.column(3, 3).unwrap().color, new);
     }
 
     #[test]

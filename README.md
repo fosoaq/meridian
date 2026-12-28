@@ -18,6 +18,8 @@ It is written from scratch and uses only the public mod API.
   block, it only grows or shrinks. Zoomed out, tiles of averaged blocks take over, so nothing flickers.
 - **What it knows.** Every chunk the game loads around you. In single player, also everything your world's save holds
   within about a thousand blocks, read in the background when you join.
+  On a server, what you have seen is kept in the game's folder (`meridian/maps/<server>/<dimension>/`, one file for
+  each 512 x 512 blocks) and comes back the next time you join.
 
 Built in Rust with no dependencies outside the SDK: the part that does not need the game is the crate
 `src/core` (`cargo test --manifest-path src/core/Cargo.toml`). Setting `MERIDIAN_PERF` in the game's environment

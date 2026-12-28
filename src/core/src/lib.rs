@@ -9,6 +9,7 @@ pub mod layout;
 pub mod light;
 pub mod marker;
 pub mod nbt;
+pub mod persist;
 pub mod render;
 pub mod store;
 pub mod tiles;
