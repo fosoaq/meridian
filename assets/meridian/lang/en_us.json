@@ -1,0 +1,14 @@
+{
+  "meridian.key.category": "Meridian",
+  "meridian.key.map": "Open the map",
+  "meridian.key.zoom_in": "Zoom the minimap in",
+  "meridian.key.zoom_out": "Zoom the minimap out",
+  "meridian.settings.rotate": "Minimap turns with you",
+  "meridian.settings.circle": "Round minimap",
+  "meridian.settings.smooth": "Smooth minimap edges",
+  "meridian.settings.size": "Minimap size",
+  "meridian.settings.size.small": "Small",
+  "meridian.settings.size.medium": "Medium",
+  "meridian.settings.size.large": "Large",
+  "meridian.settings.size.huge": "Huge"
+}

@@ -1,0 +1,14 @@
+{
+  "meridian.key.category": "Meridian",
+  "meridian.key.map": "Открыть карту",
+  "meridian.key.zoom_in": "Приблизить миникарту",
+  "meridian.key.zoom_out": "Отдалить миникарту",
+  "meridian.settings.rotate": "Миникарта поворачивается с вами",
+  "meridian.settings.circle": "Круглая миникарта",
+  "meridian.settings.smooth": "Сглаживать края миникарты",
+  "meridian.settings.size": "Размер миникарты",
+  "meridian.settings.size.small": "Маленький",
+  "meridian.settings.size.medium": "Средний",
+  "meridian.settings.size.large": "Большой",
+  "meridian.settings.size.huge": "Огромный"
+}

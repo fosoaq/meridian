@@ -1,0 +1,18 @@
+id = "meridian"
+name = "Meridian"
+version = "0.1.0"
+description = "A minimap and a world map for Horizon."
+authors = ["fosoaq"]
+license = "MIT"
+homepage = "https://github.com/fosoaq/meridian"
+issues = "https://github.com/fosoaq/meridian/issues"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+# The game build this mod is compiled against. Meridian uses only the public mod API (no [[native.mixin]] rows),
+# so the pin may move to any build that has the same hooks (including stock Horizon).
+[native]
+game = "26.3"
+horizon = "b5b2c061c08e76c3a4ebaef066d4fb3045063bf4"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
