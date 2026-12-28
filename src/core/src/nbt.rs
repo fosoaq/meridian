@@ -57,11 +57,16 @@ impl Tag {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Tags still allowed in this tree: an element costs little to write and more to hold, so damaged data could
+    /// otherwise grow a small input into a huge tree.
+    budget: usize,
 }
 
 const MAX_DEPTH: usize = 64;
 /// More elements than this in one array or list is not a chunk.
 const MAX_LEN: usize = 1 << 22;
+/// More tags than this in one tree is not a chunk (a real one holds some thousands).
+const MAX_TAGS: usize = 1 << 18;
 
 impl Reader<'_> {
     fn bytes(&mut self, n: usize) -> Option<&[u8]> {
@@ -93,6 +98,7 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return None;
         }
+        self.budget = self.budget.checked_sub(1)?;
         Some(match kind {
             1 => Tag::Byte(self.u8()? as i8),
             2 => Tag::Short(i16::from_be_bytes(self.be()?)),
@@ -143,7 +149,7 @@ impl Reader<'_> {
 
 /// The root of a saved tree: a named compound (its name is dropped).
 pub fn read(data: &[u8]) -> Option<Tag> {
-    let mut r = Reader { data, pos: 0 };
+    let mut r = Reader { data, pos: 0, budget: MAX_TAGS };
     let kind = r.u8()?;
     if kind != 10 {
         return None;
@@ -237,5 +243,11 @@ pub(crate) mod tests {
         assert!(read(&[10, 0, 0, 3, 0, 1, b'x', 0]).is_none(), "cut in the middle of an int");
         // a list claiming more elements than any chunk has
         assert!(read(&[10, 0, 0, 9, 0, 1, b'l', 1, 0x7f, 0xff, 0xff, 0xff, 0]).is_none());
+        // a long list of empty compounds: one byte each to write, far more to hold
+        let mut many = vec![10, 0, 0, 9, 0, 1, b'l', 10];
+        many.extend(((MAX_TAGS + 10) as i32).to_be_bytes());
+        many.extend(std::iter::repeat_n(0u8, MAX_TAGS + 10));
+        many.push(0);
+        assert!(read(&many).is_none());
     }
 }

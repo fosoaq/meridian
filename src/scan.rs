@@ -160,8 +160,9 @@ pub fn column(
         if let Some(l) = palette.look(ground) {
             seen = (ground, ground_h - 1, l);
         }
-        let mut y = seen.1;
-        while seen.2.kind == Kind::Hidden && y > seen.1 - 24 {
+        // at most 24 blocks further down: the bound is fixed before the walk, which moves `seen`
+        let (mut y, bottom) = (seen.1, seen.1.saturating_sub(24));
+        while seen.2.kind == Kind::Hidden && y > bottom {
             y -= 1;
             let Some(s) = src.below(palette, y) else { break };
             if let Some(l) = palette.look(s) {

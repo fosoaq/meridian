@@ -7,8 +7,8 @@ use crate::nbt::{self, Tag};
 
 /// Chunks along a region's side.
 pub const REGION: usize = 32;
-/// A chunk record bigger than this is damaged.
-const MAX_CHUNK: usize = 64 << 20;
+/// A chunk bigger than this uncompressed is damaged (a real one is some hundreds of kilobytes at most).
+const MAX_CHUNK: usize = 16 << 20;
 
 /// The heights a saved chunk keeps (`Heightmap.Types`), as [`SavedChunk::height`] takes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
