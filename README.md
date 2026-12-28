@@ -25,6 +25,11 @@ It is written from scratch and uses only the public mod API.
   On a server, what you have seen is kept in the game's folder (`meridian/maps/<server>/<dimension>/`, one file for
   each 512 x 512 blocks) and comes back the next time you join.
 
+## Install
+
+In the Mors launcher, open Discover, Mods, and install Meridian; it is built for your game once and kept up to date.
+Each release also attaches the `.hmod` file, which any Horizon launcher can install.
+
 Built in Rust with no dependencies outside the SDK: the part that does not need the game is the crate
 `src/core` (`cargo test --manifest-path src/core/Cargo.toml`). Setting `MERIDIAN_PERF` in the game's environment
 prints what the map costs every five seconds.

@@ -1,0 +1,53 @@
+name: CI
+
+# On every push and pull request: format, tests, a compile check against the public Horizon Mod SDK, and the .hmod pack.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  HORIZON_PUBLIC_SDK_TAG: sdk-32847fd831fbc510add5a2596e3350a8df2d0790
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src/core
+      - name: Format
+        run: git ls-files '*.rs' | xargs rustfmt --check --edition 2024
+      - name: Tests
+        run: cargo test --manifest-path src/core/Cargo.toml
+      - name: Lints of the core
+        run: cargo clippy --manifest-path src/core/Cargo.toml --all-targets -- -D warnings
+      - name: The versions agree
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' horizon-mod.toml | head -1)
+          for f in Cargo.toml src/core/Cargo.toml; do
+            [ "$(sed -n 's/^version = "\(.*\)"/\1/p' $f | head -1)" = "$v" ] || { echo "::error::$f is not at $v"; exit 1; }
+          done
+      - name: Fetch public Horizon Mod SDK API sources
+        run: |
+          mkdir -p .horizon/sdk/api
+          curl -fsSL "https://github.com/horizon-rust/horizon/releases/download/${HORIZON_PUBLIC_SDK_TAG}/api-source.tar.xz" \
+            -o .horizon/api-source.tar.xz
+          tar -xf .horizon/api-source.tar.xz -C .horizon/sdk/api
+      - name: Check the mod against the stock Horizon SDK
+        run: cargo check --manifest-path Cargo.toml
+      - name: Pack the .hmod
+        run: python3 tools/pack_hmod.py . dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hmod
+          path: dist/*.hmod
+          retention-days: 7
