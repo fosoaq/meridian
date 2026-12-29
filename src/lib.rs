@@ -7,8 +7,12 @@
 
 mod cave;
 mod disk;
+mod editor;
 mod layer;
+mod markers;
+mod marks;
 mod palette;
+mod panel;
 mod perf;
 mod save;
 mod scan;
@@ -17,13 +21,20 @@ mod tiles;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use meridian_core::command::Command;
 use meridian_core::tiles::{self as grid, TILE, TileKey};
+use meridian_core::waypoint::{self, Waypoint};
 use meridian_core::{Camera, MapStore, Options, Pointer, Shape, View, color, mini_side, render};
 use mod_api::{
-    ClientHost, ClientTickPostEvent, DrawContext, Flow, GuiRenderPostEvent, GuiVertex, Hooks, Identifier,
-    KeyRegistration, RenderFramePostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
+    ClientHost, ClientTickPostEvent, CommandEvent, DrawContext, Flow, GuiRenderPostEvent, GuiVertex, Hooks, Identifier,
+    KeyRegistration, RegisterClientCommandsEvent, RenderFramePostEvent, ScreenCharTypedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
 };
+
+use crate::editor::{Act, Editor, contains, tr};
+use crate::marks::Marks;
+use crate::panel::{Click, Panel};
 
 use crate::tiles::{TileCache, stand_in};
 
@@ -31,6 +42,7 @@ pub(crate) const ID: &str = "meridian";
 const KEY_MAP: &str = "map";
 const KEY_ZOOM_IN: &str = "zoom_in";
 const KEY_ZOOM_OUT: &str = "zoom_out";
+const KEY_ADD: &str = "waypoint_add";
 const MINI_TEX: &str = "meridian:minimap";
 /// The longest side asked of a texture: every GPU the game runs on takes this.
 const MAX_SIDE: usize = 4096;
@@ -68,6 +80,18 @@ mod setting {
     pub const CIRCLE: &str = "circle";
     pub const SIZE: &str = "size";
     pub const SMOOTH: &str = "smooth";
+    pub const MINI_MARKS: &str = "marks_mini";
+    pub const WORLD_MARKS: &str = "marks_world";
+    pub const BEAMS: &str = "marks_beams";
+}
+
+/// A waypoint window to open the next time the map is drawn (it is built to the screen's size).
+#[derive(Clone, Copy)]
+enum Want {
+    /// A new waypoint at a place.
+    New([i32; 3]),
+    /// The waypoint at an index of this dimension's book.
+    Edit(usize),
 }
 
 /// One dynamic texture: made on the first upload, updated after, resized when its picture changes size.
@@ -151,6 +175,13 @@ struct State {
     perf: Option<perf::Perf>,
     /// Which world the map is of (`world_key`): another one starts from nothing.
     world: String,
+    /// The player's waypoints, the window that changes one, and the list beside the map.
+    marks: Marks,
+    editor: Option<Editor>,
+    want: Option<Want>,
+    panel: Panel,
+    /// Whether the player was alive on the last tick, to notice a death.
+    alive: bool,
 }
 
 impl Default for State {
@@ -187,11 +218,139 @@ impl Default for State {
             gui_size: (854.0, 480.0),
             perf: perf::Perf::from_env(),
             world: String::new(),
+            marks: Marks::default(),
+            editor: None,
+            want: None,
+            panel: Panel::default(),
+            alive: false,
         }
     }
 }
 
 impl State {
+    /// The block the player stands in: from the player's own position, else from the camera.
+    fn feet(&self, host: &dyn ClientHost) -> [i32; 3] {
+        let at = host.local_player().and_then(|p| p.entity().position(host)).unwrap_or([
+            self.eye[0],
+            self.eye[1] - 1.62,
+            self.eye[2],
+        ]);
+        [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32]
+    }
+
+    /// A death of the player goes in the book as a waypoint, at the last place the player was seen alive.
+    fn watch_death(&mut self, host: &dyn ClientHost) {
+        match is_alive(host) {
+            Some(true) => self.alive = true,
+            Some(false) if self.alive => {
+                self.alive = false;
+                if !self.dimension.is_empty() {
+                    let (dimension, at) = (self.dimension.clone(), self.feet(host));
+                    self.marks.book(&dimension).add_death(at, 14);
+                    self.marks.changed(&dimension);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the window of a waypoint asked for: close, or put its waypoint in the book (or take it out).
+    fn finish_editor(&mut self, act: Act) {
+        match act {
+            Act::Nothing => {}
+            Act::Cancel => self.editor = None,
+            Act::Save | Act::Delete => {
+                let Some(editor) = self.editor.take() else { return };
+                let mut mark = editor.mark();
+                let book = self.marks.book(&editor.dimension);
+                match (act, editor.index) {
+                    (Act::Delete, Some(i)) => {
+                        book.remove(i);
+                    }
+                    (_, Some(i)) => {
+                        if mark.name.is_empty() {
+                            mark.name = book.marks().get(i).map(|m| m.name.clone()).unwrap_or_default();
+                        }
+                        book.replace(i, mark);
+                    }
+                    (_, None) => {
+                        mark.name = book.free_name(&mark.name);
+                        book.add(mark);
+                    }
+                }
+                self.marks.changed(&editor.dimension);
+            }
+        }
+    }
+
+    /// The panel's rectangle and rows on a screen of `size`.
+    fn panel_rows(&mut self, host: &dyn ClientHost, size: [f32; 2]) -> ([f32; 4], Vec<panel::Row>) {
+        let dimension = self.dimension.clone();
+        let foreign: Vec<marks::Shown> = self.marks.shown(&dimension).into_iter().filter(|s| s.foreign).collect();
+        let words = panel::Words {
+            new: tr(host, "waypoint.new_here", "New waypoint"),
+            ungrouped: tr(host, "waypoint.ungrouped", "Ungrouped"),
+            portal: tr(host, "waypoint.across", "Across the portal"),
+            empty: tr(host, "waypoint.none", "No waypoints yet"),
+        };
+        let rect = Panel::rect(size);
+        let here = (self.player.0, self.player.1);
+        let book = self.marks.book(&dimension);
+        let (rows, height) = self.panel.rows(book, &foreign, &words, rect, here);
+        self.panel.scroll = self.panel.scroll.clamp(0.0, (height - rect[3]).max(0.0));
+        (rect, rows)
+    }
+
+    /// Opens the window of a waypoint, built to a screen of `size`.
+    fn open_editor(&mut self, host: &dyn ClientHost, size: [f32; 2], want: Want) {
+        let dimension = self.dimension.clone();
+        let color = self.next_color();
+        let book = self.marks.book(&dimension);
+        let (index, mark) = match want {
+            Want::New(at) => (None, Waypoint::new("", at, color, "")),
+            Want::Edit(i) => match book.marks().get(i) {
+                Some(m) => (Some(i), m.clone()),
+                None => return,
+            },
+        };
+        self.editor = Some(Editor::new(host, size, &dimension, index, &mark, book.groups()));
+    }
+
+    /// The world position under the cursor at `at`, as the block a waypoint made there stands on.
+    fn place_at(&self, host: &dyn ClientHost, at: [f32; 2]) -> [i32; 3] {
+        let frame = MapFrame::new(&self.camera, self.map_size, gui_scale(host));
+        let wx = (frame.x + (at[0] as f64 - frame.w / 2.0) / frame.scale).floor() as i32;
+        let wz = (frame.z + (at[1] as f64 - frame.h / 2.0) / frame.scale).floor() as i32;
+        let y = match self.stores.get(&self.key).and_then(|s| s.column(wx, wz)) {
+            Some(col) => col.top as i32 + 1,
+            None => self.eye[1].floor() as i32,
+        };
+        [wx, y, wz]
+    }
+
+    /// The index of the dimension's own waypoint drawn under the cursor at `at`, if one is.
+    fn mark_under(&mut self, host: &dyn ClientHost, at: [f32; 2]) -> Option<usize> {
+        let frame = MapFrame::new(&self.camera, self.map_size, gui_scale(host));
+        let dimension = self.dimension.clone();
+        self.marks
+            .shown(&dimension)
+            .into_iter()
+            .filter(|s| !s.foreign)
+            .filter_map(|s| {
+                let (x, y) = frame.to_screen(s.mark.x as f64 + 0.5, s.mark.z as f64 + 0.5);
+                let d = ((x as f32 - at[0]).powi(2) + (y as f32 - at[1]).powi(2)).sqrt();
+                (d < 9.0).then_some((d, s.index))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i)| i)
+    }
+
+    /// A colour for the next waypoint: the palette in turn, never white.
+    fn next_color(&mut self) -> u8 {
+        let dimension = self.dimension.clone();
+        (self.marks.book(&dimension).marks().len() % (waypoint::COLORS.len() - 1) + 1) as u8
+    }
+
     /// Drops the slices of the dimension shown longest ago, keeping the few latest and the one now shown.
     fn forget_old_slices(&mut self, keep: &str) {
         const KEPT: usize = 6;
@@ -233,6 +392,11 @@ impl State {
         self.shown.clear();
         self.mini_drawn = Drawn::default();
         self.map_open = false;
+        self.marks.save();
+        self.marks = Marks::default();
+        self.editor = None;
+        self.want = None;
+        self.alive = false;
         if !self.tiles.is_empty() {
             self.tiles.clear(host);
         }
@@ -252,6 +416,11 @@ fn world_key(host: &dyn ClientHost) -> String {
 #[derive(Default)]
 pub struct Meridian {
     state: Mutex<State>,
+}
+
+/// Whether the local player is alive, when the game says.
+fn is_alive(host: &dyn ClientHost) -> Option<bool> {
+    host.local_player()?.entity().is_alive(host)
 }
 
 fn quantise(v: f64) -> i64 {
@@ -324,7 +493,7 @@ fn draw_pointer(draw: &mut dyn DrawContext, p: Pointer) {
 }
 
 /// A round badge: a filled sixteen-sided polygon.
-fn disc(draw: &mut dyn DrawContext, x: f32, y: f32, r: f32, argb: u32) {
+pub(crate) fn disc(draw: &mut dyn DrawContext, x: f32, y: f32, r: f32, argb: u32) {
     let at = |i: usize| {
         let a = i as f32 * std::f32::consts::TAU / 16.0;
         GuiVertex { pos: [x + r * a.cos(), y + r * a.sin()], argb }
@@ -332,6 +501,51 @@ fn disc(draw: &mut dyn DrawContext, x: f32, y: f32, r: f32, argb: u32) {
     let centre = GuiVertex { pos: [x, y], argb };
     let tris: Vec<[GuiVertex; 3]> = (0..16).map(|i| [centre, at(i), at(i + 1)]).collect();
     draw.triangles(&tris);
+}
+
+/// The waypoints in the world, over the picture: a badge where each one is, and near the middle of the view its name
+/// and distance; a faint beam up from it far enough away to see.
+fn world_marks(host: &dyn ClientHost, st: &mut State, draw: &mut dyn DrawContext) {
+    let dimension = st.dimension.clone();
+    if dimension.is_empty() {
+        return;
+    }
+    let [gw, gh] = draw.size();
+    let eye = st.eye;
+    let beams = host.setting_bool(setting::BEAMS).unwrap_or(true);
+    let mut list: Vec<(f64, marks::Shown)> = st
+        .marks
+        .shown(&dimension)
+        .into_iter()
+        .map(|s| {
+            let d = ((s.mark.x as f64 + 0.5 - eye[0]).powi(2)
+                + (s.mark.y as f64 - eye[1]).powi(2)
+                + (s.mark.z as f64 + 0.5 - eye[2]).powi(2))
+            .sqrt();
+            (d, s)
+        })
+        .collect();
+    // the far ones first, so the near ones lie over them
+    list.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (distance, s) in list {
+        let m = &s.mark;
+        let base = [m.x as f64 + 0.5, m.y as f64, m.z as f64 + 0.5];
+        if beams && distance > 6.0 {
+            markers::beam(host, draw, base, m.argb(), if s.foreign { 0x60 } else { 0x90 });
+        }
+        let Some(p) = host.project([base[0], base[1] + 1.2, base[2]]) else { continue };
+        let (x, y) = ((p[0] + 1.0) / 2.0 * gw, (1.0 - p[1]) / 2.0 * gh);
+        if distance < 1.5 || x < -20.0 || x > gw + 20.0 || y < -20.0 || y > gh + 20.0 {
+            continue;
+        }
+        let focus = ((x - gw / 2.0).powi(2) + (y - gh / 2.0).powi(2)).sqrt() < 50.0;
+        let r = if focus { 7.0 } else { 5.0 };
+        markers::badge(draw, (x, y), r, m, s.foreign, if focus { 0xFF } else { 0xD8 });
+        if focus {
+            markers::tag(draw, &m.name, x, y - r - 12.0, 0xFFFFFFFF);
+            markers::tag(draw, &waypoint::distance_label(distance), x, y + r + 3.0, 0xFFC8CBD2);
+        }
+    }
 }
 
 /// The map's line under the screen: the block under the cursor, its biome, and the zoom.
@@ -372,6 +586,9 @@ impl Hooks for Meridian {
                 ],
                 1,
             ),
+            mod_api::SettingSpec::toggle(setting::MINI_MARKS, "meridian.settings.marks_mini", true),
+            mod_api::SettingSpec::toggle(setting::WORLD_MARKS, "meridian.settings.marks_world", true),
+            mod_api::SettingSpec::toggle(setting::BEAMS, "meridian.settings.marks_beams", true),
         ];
         for setting in settings {
             let _ = registrar.register_setting(setting);
@@ -380,6 +597,7 @@ impl Hooks for Meridian {
             (KEY_MAP, "key.keyboard.m", "meridian.key.map"),
             (KEY_ZOOM_IN, "key.keyboard.equal", "meridian.key.zoom_in"),
             (KEY_ZOOM_OUT, "key.keyboard.minus", "meridian.key.zoom_out"),
+            (KEY_ADD, "key.keyboard.b", "meridian.key.waypoint"),
         ] {
             registrar
                 .register_key_mapping(KeyRegistration::new(id, key).label(label).category("meridian.key.category"));
@@ -400,6 +618,7 @@ impl Hooks for Meridian {
         if st.world != world {
             st.forget_world(host);
             st.disk = disk::Disk::open(&world);
+            st.marks = Marks::open(&world);
             st.world = world;
         }
         if st.close {
@@ -414,6 +633,15 @@ impl Hooks for Meridian {
                 st.camera = Camera::new(x, z, st.map_zoom);
             }
         }
+        if host.consume_click(ID, KEY_ADD) && host.playing() {
+            st.want = Some(Want::New(st.feet(host)));
+            if host.mod_screen() != Some(ID) && host.mod_screen_open(ID) {
+                let (x, z, _) = st.player;
+                st.camera = Camera::new(x, z, st.map_zoom);
+            }
+        }
+        st.watch_death(host);
+        st.marks.save();
         let mut zoom = 0i32;
         while host.consume_click(ID, KEY_ZOOM_IN) {
             zoom += 1;
@@ -580,7 +808,13 @@ impl Hooks for Meridian {
         let Ok(mut st) = self.state.try_lock() else { return };
         let [gw, gh] = event.batch.size();
         st.gui_size = (gw, gh);
-        if !st.in_world || !st.mini.made || event.gui_hidden || host.mod_screen().is_some() {
+        if !st.in_world || event.gui_hidden || host.mod_screen().is_some() {
+            return;
+        }
+        if host.setting_bool(setting::WORLD_MARKS).unwrap_or(true) {
+            world_marks(host, &mut st, &mut *event.batch);
+        }
+        if !st.mini.made {
             return;
         }
         let gui = gui_scale(host);
@@ -594,7 +828,19 @@ impl Hooks for Meridian {
         }
         event.batch.sprite(MINI_TEX, inside([0.0, 0.0, tw as f32, th as f32]), [x, y, side, side], None);
         let (cx, cy) = (x + side / 2.0, y + side / 2.0);
-        let yaw = st.player.2;
+        let (wx, wz, yaw) = st.player;
+        if host.setting_bool(setting::MINI_MARKS).unwrap_or(true) {
+            let dimension = st.dimension.clone();
+            let per = MINI_SCALES[st.mini_step] as f32;
+            let heading = if rotate { -(yaw + 180.0).to_radians() } else { 0.0 };
+            for s in st.marks.shown(&dimension) {
+                let (dx, dz) = ((s.mark.x as f64 + 0.5 - wx) as f32 * per, (s.mark.z as f64 + 0.5 - wz) as f32 * per);
+                let [ox, oy] = waypoint::turn(dx, dz, heading);
+                let ([ox, oy], within) = waypoint::on_minimap(ox, oy, side / 2.0, circle, 4.0);
+                let (r, alpha) = if within { (3.6, 0xFF) } else { (3.0, 0xC0) };
+                markers::badge(&mut *event.batch, (cx + ox, cy + oy), r, &s.mark, s.foreign, alpha);
+            }
+        }
         let angle = if rotate { 0.0 } else { (yaw + 180.0).to_radians() };
         draw_pointer(&mut *event.batch, Pointer { x: cx, y: cy, angle, size: 4.5 });
         if rotate {
@@ -631,10 +877,18 @@ impl Hooks for Meridian {
         let (px, pz, yaw) = st.player;
         let (ax, ay) = frame.to_screen(px, pz);
         let angle = (yaw + 180.0).to_radians();
+        draw_marks(&mut st, &mut *event.draw, &frame);
         draw_pointer(&mut *event.draw, Pointer { x: ax as f32, y: ay as f32, angle, size: 5.5 });
+        draw_waypoints(host, &mut st, &mut *event.draw, &frame);
         let line = status_line(host, &st, &frame);
         event.draw.fill([0.0, h - 14.0, w, 14.0], 0x90000000);
         event.draw.text(&line, [6.0, h - 12.0], 0xFFE8E8E8, true);
+        if let Some(want) = st.want.take() {
+            st.open_editor(host, [w, h], want);
+        }
+        if let Some(editor) = st.editor.as_mut() {
+            editor.draw(&mut *event.draw, host, event.screen.mouse);
+        }
     }
 
     fn screen_mouse_button_pressed_pre(
@@ -645,9 +899,55 @@ impl Hooks for Meridian {
         if host.mod_screen() != Some(ID) {
             return Flow::Continue;
         }
-        if let Ok(mut st) = self.state.try_lock()
-            && event.button == 0
-        {
+        let Ok(mut st) = self.state.try_lock() else { return Flow::Cancel };
+        let at = [event.screen.mouse[0], event.screen.mouse[1]];
+        if let Some(editor) = st.editor.as_mut() {
+            let act = editor.mouse_pressed(host, at, event.button, event.modifiers);
+            st.finish_editor(act);
+            return Flow::Cancel;
+        }
+        let size = [st.map_size.0, st.map_size.1];
+        if event.button == 0 && contains(tab_rect(size), at) {
+            st.panel.open = !st.panel.open;
+            return Flow::Cancel;
+        }
+        if st.panel.open && contains(Panel::rect(size), at) {
+            let (_, rows) = st.panel_rows(host, size);
+            if event.button == 0 {
+                match st.panel.click(&rows, at) {
+                    Click::Nothing => {}
+                    Click::New => st.want = Some(Want::New(st.feet(host))),
+                    Click::Group(group) => {
+                        let dimension = st.dimension.clone();
+                        let book = st.marks.book(&dimension);
+                        let hidden = book.group_hidden(&group);
+                        book.set_group_hidden(&group, !hidden);
+                        st.marks.changed(&dimension);
+                    }
+                    Click::Mark(i) => {
+                        let dimension = st.dimension.clone();
+                        let book = st.marks.book(&dimension);
+                        let hidden = book.marks().get(i).is_some_and(|m| m.hidden);
+                        book.set_hidden(i, !hidden);
+                        st.marks.changed(&dimension);
+                    }
+                    Click::Edit(i) => st.want = Some(Want::Edit(i)),
+                    Click::Centre(x, z) => st.camera.centre_on(x, z),
+                }
+            } else if event.button == 1
+                && let Some(i) = st.panel.mark_at(&rows, at)
+            {
+                st.want = Some(Want::Edit(i));
+            }
+            return Flow::Cancel;
+        }
+        if event.button == 1 {
+            let want = match st.mark_under(host, at) {
+                Some(i) => Want::Edit(i),
+                None => Want::New(st.place_at(host, at)),
+            };
+            st.want = Some(want);
+        } else if event.button == 0 {
             st.dragging = true;
         }
         Flow::Cancel
@@ -661,11 +961,13 @@ impl Hooks for Meridian {
         if host.mod_screen() != Some(ID) {
             return Flow::Continue;
         }
-        if let Ok(mut st) = self.state.try_lock()
-            && event.button == 0
-        {
-            st.dragging = false;
-            st.camera.release();
+        if let Ok(mut st) = self.state.try_lock() {
+            if let Some(editor) = st.editor.as_mut() {
+                editor.mouse_released(event.button);
+            } else if event.button == 0 {
+                st.dragging = false;
+                st.camera.release();
+            }
         }
         Flow::Cancel
     }
@@ -675,6 +977,10 @@ impl Hooks for Meridian {
             return Flow::Continue;
         }
         if let Ok(mut st) = self.state.try_lock()
+            && let Some(editor) = st.editor.as_mut()
+        {
+            editor.mouse_dragged(host, [event.screen.mouse[0], event.screen.mouse[1]], event.button);
+        } else if let Ok(mut st) = self.state.try_lock()
             && st.dragging
         {
             let dt = st.last_frame.elapsed().as_secs_f64().max(1.0 / 240.0);
@@ -690,6 +996,14 @@ impl Hooks for Meridian {
         if let Ok(mut st) = self.state.try_lock() {
             let notches = event.scroll[1];
             let (w, h) = st.map_size;
+            let at = [event.screen.mouse[0], event.screen.mouse[1]];
+            if st.editor.is_some() {
+                return Flow::Cancel;
+            }
+            if st.panel.open && contains(Panel::rect([w, h]), at) {
+                st.panel.scrolled(notches as f32);
+                return Flow::Cancel;
+            }
             let (mx, my) = (event.screen.mouse[0] as f64, event.screen.mouse[1] as f64);
             st.camera.zoom(notches, mx, my, w as f64, h as f64);
         }
@@ -705,6 +1019,11 @@ impl Hooks for Meridian {
             return Flow::Continue;
         }
         let Ok(mut st) = self.state.try_lock() else { return Flow::Cancel };
+        if let Some(editor) = st.editor.as_mut() {
+            let act = editor.key_pressed(host, event.key, event.modifiers);
+            st.finish_editor(act);
+            return Flow::Cancel;
+        }
         let pan = 24.0 / st.camera.scale.max(0.01);
         match event.key {
             "key.keyboard.left" | "key.keyboard.a" => st.camera.pan_blocks(-pan, 0.0),
@@ -721,9 +1040,235 @@ impl Hooks for Meridian {
             }
             "key.keyboard.space" | "key.keyboard.home" | "key.keyboard.c" => st.camera.recentre(),
             "key.keyboard.m" => st.close = true,
+            "key.keyboard.l" => st.panel.open = !st.panel.open,
+            "key.keyboard.b" => st.want = Some(Want::New(st.feet(host))),
             _ => {}
         }
         Flow::Cancel
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(ID) {
+            return Flow::Continue;
+        }
+        if let Ok(mut st) = self.state.try_lock()
+            && let Some(editor) = st.editor.as_mut()
+        {
+            editor.char_typed(host, event.c);
+        }
+        Flow::Cancel
+    }
+
+    fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut RegisterClientCommandsEvent<'_>) {
+        // not `waypoint`: the game has a command of that name already
+        for root in ["wp", "waypoints"] {
+            for usage in [
+                "",
+                " help",
+                " list",
+                " add [name:text]",
+                " remove <name:text>",
+                " show <name:text>",
+                " hide <name:text>",
+                " link <name:text>",
+                " unlink <name:text>",
+            ] {
+                event.commands.push(mod_api::Command::new(&format!("{root}{usage}")));
+            }
+        }
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Some(parsed) = meridian_core::command::parse(event.command) else { return Flow::Continue };
+        let Ok(mut st) = self.state.try_lock() else { return Flow::Continue };
+        let lines = match parsed {
+            Ok(command) => run_command(&mut st, &*host, command),
+            Err(()) => vec![tr(&*host, "waypoint.usage", USAGE)],
+        };
+        for line in lines {
+            let _ = host.chat_line(Text::literal(line));
+        }
+        Flow::Cancel
+    }
+}
+
+const USAGE: &str =
+    "Usage: /wp add [name] [x y z] | remove <name> | list | show|hide <name or group> | link|unlink <name>";
+
+/// The tab at the top right that opens the list of waypoints.
+fn tab_rect([w, _]: [f32; 2]) -> [f32; 4] {
+    [w - 84.0, 4.0, 80.0, 14.0]
+}
+
+/// Fills `{}` in a line of text with `args`, in order.
+fn fill(template: &str, args: &[String]) -> String {
+    let mut out = String::new();
+    let mut parts = template.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for (part, arg) in parts.zip(args.iter().map(String::as_str).chain(std::iter::repeat(""))) {
+        out.push_str(arg);
+        out.push_str(part);
+    }
+    out
+}
+
+/// Runs a `/wp` command on this dimension's book and returns what to tell the player.
+fn run_command(st: &mut State, host: &dyn ClientHost, command: Command) -> Vec<String> {
+    let dimension = st.dimension.clone();
+    if dimension.is_empty() {
+        return Vec::new();
+    }
+    let say = |key: &str, english: &str, args: &[String]| fill(&tr(host, key, english), args);
+    let (here, color) = (st.feet(host), st.next_color());
+    let book = st.marks.book(&dimension);
+    let mut changed = true;
+    let lines = match command {
+        Command::Help => {
+            changed = false;
+            vec![tr(host, "waypoint.usage", USAGE)]
+        }
+        Command::List => {
+            changed = false;
+            if book.is_empty() {
+                vec![say("waypoint.cmd.none", "No waypoints in this dimension.", &[])]
+            } else {
+                let template = tr(host, "waypoint.cmd.line", "{} ({}, {}, {}){}");
+                let hidden = tr(host, "waypoint.cmd.hidden", " [hidden]");
+                book.marks()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let tail = if book.shown(i) { String::new() } else { hidden.clone() };
+                        fill(&template, &[m.name.clone(), m.x.to_string(), m.y.to_string(), m.z.to_string(), tail])
+                    })
+                    .collect()
+            }
+        }
+        Command::Add { name, at } => {
+            let at = at.unwrap_or(here);
+            let mark = Waypoint::new(&book.free_name(&name), at, color, "");
+            let args = [mark.name.clone(), at[0].to_string(), at[1].to_string(), at[2].to_string()];
+            book.add(mark);
+            vec![say("waypoint.cmd.added", "Waypoint {} added at {}, {}, {}.", &args)]
+        }
+        Command::Remove(name) => match book.find(&name) {
+            Some(i) => {
+                let gone = book.remove(i).map(|m| m.name).unwrap_or(name);
+                vec![say("waypoint.cmd.removed", "Waypoint {} removed.", &[gone])]
+            }
+            None => {
+                changed = false;
+                vec![say("waypoint.cmd.unknown", "No waypoint called {}.", &[name])]
+            }
+        },
+        Command::Visible { name, shown } => {
+            let group = book.groups().into_iter().find(|g| !g.is_empty() && g.to_lowercase() == name.to_lowercase());
+            let line =
+                if shown { ("waypoint.cmd.shown", "{} is shown.") } else { ("waypoint.cmd.hid", "{} is hidden.") };
+            if let Some(i) = book.find(&name) {
+                book.set_hidden(i, !shown);
+                let label = book.marks()[i].name.clone();
+                vec![say(line.0, line.1, &[label])]
+            } else if let Some(group) = group {
+                book.set_group_hidden(&group, !shown);
+                vec![say(line.0, line.1, &[group])]
+            } else {
+                changed = false;
+                vec![say("waypoint.cmd.unknown", "No waypoint called {}.", &[name])]
+            }
+        }
+        Command::Link { name, linked } => match book.find(&name) {
+            None => {
+                changed = false;
+                vec![say("waypoint.cmd.unknown", "No waypoint called {}.", &[name])]
+            }
+            Some(_) if waypoint::crossing(&dimension).is_none() => {
+                changed = false;
+                vec![say(
+                    "waypoint.cmd.nolink",
+                    "A waypoint crosses a portal only between the Overworld and the Nether.",
+                    &[],
+                )]
+            }
+            Some(i) => {
+                let mut mark = book.marks()[i].clone();
+                mark.linked = linked;
+                let label = mark.name.clone();
+                book.replace(i, mark);
+                if linked {
+                    vec![say("waypoint.cmd.linked", "{} is also shown across the portal.", &[label])]
+                } else {
+                    vec![say("waypoint.cmd.unlinked", "{} is no longer shown across the portal.", &[label])]
+                }
+            }
+        },
+    };
+    if changed {
+        st.marks.changed(&dimension);
+    }
+    lines
+}
+
+/// The waypoints on the big map: a badge for each, and a name tag when zoomed in.
+fn draw_marks(st: &mut State, draw: &mut dyn DrawContext, frame: &MapFrame) {
+    let size = [frame.w as f32, frame.h as f32];
+    let dimension = st.dimension.clone();
+    let names = frame.scale >= 0.2;
+    for s in st.marks.shown(&dimension) {
+        let (x, y) = frame.to_screen(s.mark.x as f64 + 0.5, s.mark.z as f64 + 0.5);
+        let (x, y) = (x as f32, y as f32);
+        if x < -40.0 || y < -40.0 || x > size[0] + 40.0 || y > size[1] + 40.0 {
+            continue;
+        }
+        markers::badge(draw, (x, y), 6.5, &s.mark, s.foreign, 0xFF);
+        if names {
+            markers::tag(draw, &s.mark.name, x, y + 9.0, 0xFFFFFFFF);
+        }
+    }
+}
+
+/// The details of the waypoint under the cursor, the tab and the list.
+fn draw_waypoints(host: &dyn ClientHost, st: &mut State, draw: &mut dyn DrawContext, frame: &MapFrame) {
+    let size = [frame.w as f32, frame.h as f32];
+    let mouse = if st.editor.is_some() { [-100.0, -100.0] } else { [st.mouse.0, st.mouse.1] };
+    let dimension = st.dimension.clone();
+    let mut hover = None;
+    for s in st.marks.shown(&dimension) {
+        let (x, y) = frame.to_screen(s.mark.x as f64 + 0.5, s.mark.z as f64 + 0.5);
+        let (x, y) = (x as f32, y as f32);
+        if ((x - mouse[0]).powi(2) + (y - mouse[1]).powi(2)).sqrt() < 9.0 {
+            hover = Some((x, y, s));
+        }
+    }
+    if let Some((x, y, s)) = hover {
+        let m = &s.mark;
+        let mut lines = vec![
+            (m.name.clone(), 0xFFFFFFFF),
+            (format!("{}, {}, {}", m.x, m.y, m.z), 0xFFC8CBD2),
+            (waypoint::distance_label(m.distance(st.player.0, st.player.1)), 0xFFA8ABB3),
+        ];
+        if s.foreign {
+            lines.push((tr(host, "waypoint.across", "Across the portal"), 0xFF8AD62E));
+        } else if !m.group.is_empty() {
+            lines.push((m.group.clone(), 0xFFA8ABB3));
+        }
+        let width = lines.iter().map(|(t, _)| draw.text_width(t)).fold(0.0, f32::max) + 8.0;
+        let (bx, by) =
+            ((x + 12.0).min(size[0] - width - 2.0), (y + 12.0).min(size[1] - 12.0 * lines.len() as f32 - 8.0));
+        draw.fill([bx, by, width, 12.0 * lines.len() as f32 + 4.0], 0xE0101114);
+        for (i, (text, tone)) in lines.iter().enumerate() {
+            draw.text(text, [bx + 4.0, by + 3.0 + 12.0 * i as f32], *tone, false);
+        }
+    }
+    let tab = tab_rect(size);
+    let lit = st.panel.open || contains(tab, mouse);
+    draw.fill(tab, if lit { 0xE0383B44 } else { 0xB0181A1F });
+    let title = tr(host, "waypoint.title", "Waypoints");
+    let tw = draw.text_width(&title);
+    draw.text(&title, [tab[0] + (tab[2] - tw) / 2.0, tab[1] + 3.0], 0xFFE8E8E8, false);
+    if st.panel.open {
+        let (rect, rows) = st.panel_rows(host, size);
+        st.panel.draw(draw, &rows, rect, mouse);
     }
 }
 

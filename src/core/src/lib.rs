@@ -4,6 +4,7 @@
 pub mod anvil;
 pub mod camera;
 pub mod color;
+pub mod command;
 pub mod inflate;
 pub mod layout;
 pub mod light;
@@ -15,6 +16,7 @@ pub mod slice;
 pub mod store;
 pub mod tiles;
 pub mod view;
+pub mod waypoint;
 
 pub use camera::{Camera, NOTCH, ZOOM_MAX, ZOOM_MIN};
 pub use color::Rgba;
