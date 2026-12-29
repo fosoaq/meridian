@@ -41,7 +41,7 @@ pub struct Disk {
 }
 
 /// A name safe as a folder's: letters, digits, `.`, `-` and `_`, the rest an underscore.
-fn folder(name: &str) -> String {
+pub(crate) fn folder(name: &str) -> String {
     let s: String =
         name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
     s.trim_start_matches('.').to_owned()
@@ -162,7 +162,7 @@ fn work(root: PathBuf, jobs: Receiver<Job>, loaded: Sender<Loaded>) {
     }
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

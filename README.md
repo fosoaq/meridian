@@ -20,6 +20,15 @@ It is written from scratch and uses only the public mod API.
   in sight. Each slice is remembered on its own.
 - **How it moves.** The world map is made of tiles drawn once and stretched by the GPU: zooming or dragging moves no
   block, it only grows or shrinks. Zoomed out, tiles of averaged blocks take over, so nothing flickers.
+- **Waypoints.** `B` makes one where you stand; on the world map a right click makes one under the cursor (or changes
+  the one you click), and `L` or the Waypoints tab opens the list. A waypoint has a name, a colour and a group; the
+  list hides a single waypoint or a whole group with one click. Waypoints show as badges on both maps (at the minimap's
+  rim when they lie beyond it), with their name and distance in the world when you look towards them, and a faint beam
+  up from them. A death is noted as a waypoint of its own. Tick *Also show across the portal* and the waypoint also
+  shows in the other of the Overworld and the Nether, at eight times or an eighth of its coordinates, as a ring: for
+  finding your way through a portal tunnel. They are kept per world or server and dimension in
+  `meridian/waypoints/`. In chat, `/wp add [name] [x y z]`, `/wp remove <name>`, `/wp list`, `/wp show|hide <name or
+  group>` and `/wp link|unlink <name>` (on servers).
 - **What it knows.** Every chunk the game loads around you. In single player, also everything your world's save holds
   within about a thousand blocks, read in the background when you join.
   On a server, what you have seen is kept in the game's folder (`meridian/maps/<server>/<dimension>/`, one file for

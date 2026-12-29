@@ -28,13 +28,25 @@ pub struct Camera {
     velocity: (f64, f64),
     dragging: bool,
     pub follow: bool,
+    /// A place the camera glides to, set by [`Camera::centre_on`].
+    goto: Option<(f64, f64)>,
 }
 
 impl Camera {
     /// A camera over `(x, z)` at `scale` pixels per block, following the player.
     pub fn new(x: f64, z: f64, scale: f64) -> Camera {
         let scale = scale.clamp(ZOOM_MIN, ZOOM_MAX);
-        Camera { x, z, scale, target: scale, anchor: None, velocity: (0.0, 0.0), dragging: false, follow: true }
+        Camera {
+            x,
+            z,
+            scale,
+            target: scale,
+            anchor: None,
+            velocity: (0.0, 0.0),
+            dragging: false,
+            follow: true,
+            goto: None,
+        }
     }
 
     pub fn view(&self) -> View {
@@ -64,6 +76,7 @@ impl Camera {
         self.dragging = true;
         self.follow = false;
         self.anchor = None;
+        self.goto = None;
         let (bx, bz) = (-dx / self.scale, -dy / self.scale);
         self.x += bx;
         self.z += bz;
@@ -81,13 +94,23 @@ impl Camera {
 
     /// Moves the camera by blocks (arrow keys).
     pub fn pan_blocks(&mut self, dx: f64, dz: f64) {
+        self.goto = None;
         self.x += dx;
         self.z += dz;
         self.follow = false;
         self.anchor = None;
     }
 
+    /// Glides the camera to `(x, z)` and stops following the player.
+    pub fn centre_on(&mut self, x: f64, z: f64) {
+        self.follow = false;
+        self.velocity = (0.0, 0.0);
+        self.anchor = None;
+        self.goto = Some((x, z));
+    }
+
     pub fn recentre(&mut self) {
+        self.goto = None;
         self.follow = true;
         self.velocity = (0.0, 0.0);
         self.anchor = None;
@@ -112,7 +135,15 @@ impl Camera {
                 self.anchor = None;
             }
         }
-        if self.follow && !self.dragging {
+        if let Some((gx, gz)) = self.goto {
+            let k = 1.0 - (-10.0 * dt).exp();
+            self.x += (gx - self.x) * k;
+            self.z += (gz - self.z) * k;
+            if (gx - self.x).abs() < 0.05 && (gz - self.z).abs() < 0.05 {
+                (self.x, self.z) = (gx, gz);
+                self.goto = None;
+            }
+        } else if self.follow && !self.dragging {
             let k = 1.0 - (-10.0 * dt).exp();
             self.x += (player.0 - self.x) * k;
             self.z += (player.1 - self.z) * k;
@@ -207,6 +238,22 @@ mod tests {
         c.recentre();
         settle(&mut c, (500.0, 500.0));
         assert_eq!((c.x, c.z), (500.0, 500.0));
+    }
+
+    #[test]
+    fn centring_on_a_place_glides_there_and_stays() {
+        let mut c = Camera::new(0.0, 0.0, 1.0);
+        c.centre_on(400.0, -250.0);
+        assert!(!c.follow);
+        settle(&mut c, (0.0, 0.0));
+        assert_eq!((c.x, c.z), (400.0, -250.0));
+        // a drag takes the camera away from it
+        let mut c = Camera::new(0.0, 0.0, 1.0);
+        c.centre_on(400.0, 0.0);
+        c.drag(10.0, 0.0, 1.0 / 60.0);
+        c.release();
+        settle(&mut c, (0.0, 0.0));
+        assert!(c.x < 400.0);
     }
 
     #[test]
