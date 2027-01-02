@@ -119,3 +119,24 @@ pub fn read_slice(
     }
     Some(out)
 }
+
+/// Whether a roof (`slice::is_roof`) lies anywhere over the block `pos`, read from the sections of its chunk; `None`
+/// when the client does not hold them.
+pub fn roofed(host: &dyn ClientHost, level: LevelRef, pos: [i32; 3]) -> Option<bool> {
+    let sections = host.chunk(level, [pos[0].div_euclid(16), pos[2].div_euclid(16)])?.sections(host)?;
+    let (x, z) = (pos[0].rem_euclid(16) as usize, pos[2].rem_euclid(16) as usize);
+    for sec in sections.iter().filter(|s| s.y * 16 + 15 > pos[1]) {
+        if sec.blocks.len() < 4096 {
+            continue;
+        }
+        let roof: Vec<bool> = sec.block_palette.iter().map(|n| slice::is_roof(n)).collect();
+        let first = (pos[1] + 1 - sec.y * 16).max(0) as usize;
+        for y in first..16 {
+            let block = sec.blocks[(y << 8) | (z << 4) | x] as usize;
+            if roof.get(block).copied().unwrap_or(false) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}

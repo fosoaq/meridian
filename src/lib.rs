@@ -28,10 +28,11 @@ use meridian_core::tiles::{self as grid, TILE, TileKey};
 use meridian_core::waypoint::{self, Waypoint};
 use meridian_core::{Camera, MapStore, Options, Pointer, Shape, View, color, mini_side, render};
 use mod_api::{
-    ClientHost, ClientTickPostEvent, CommandEvent, DrawContext, Flow, GuiRenderPostEvent, GuiVertex, Hooks, Identifier,
-    KeyRegistration, RegisterClientCommandsEvent, RenderFramePostEvent, ScreenCharTypedPreEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
-    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
+    ClientHost, ClientTickPostEvent, CommandEvent, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent, GuiLayerPlacement,
+    GuiRenderPostEvent, GuiVertex, Hooks, Identifier, KeyRegistration, RegisterClientCommandsEvent,
+    RegisterGuiLayersEvent, RenderFramePostEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent,
+    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
 };
 
 use crate::editor::{Act, Editor, contains, tr};
@@ -46,6 +47,8 @@ const KEY_ZOOM_IN: &str = "zoom_in";
 const KEY_ZOOM_OUT: &str = "zoom_out";
 const KEY_ADD: &str = "waypoint_add";
 const MINI_TEX: &str = "meridian:minimap";
+/// The HUD layer the minimap and the marks in the world are drawn in.
+const HUD_LAYER: &str = "meridian:hud";
 /// The longest side asked of a texture: every GPU the game runs on takes this.
 const MAX_SIDE: usize = 4096;
 /// Chunks of a single player's save turned into map columns per tick, at most.
@@ -823,15 +826,33 @@ impl Hooks for Meridian {
         }
     }
 
-    fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    fn register_gui_layers(&self, _: &mod_api::RegistrationContext, event: &mut RegisterGuiLayersEvent<'_>) {
+        // a HUD layer, not a draw after the whole GUI: the game puts it under every screen (inventory, EMI, the
+        // Esc menu), as it does the hotbar, and over the rest of the HUD but the player list
+        event.layers.push(GuiLayer {
+            id: HUD_LAYER.to_owned(),
+            placement: GuiLayerPlacement::Below("minecraft:tab_list".to_owned()),
+        });
+    }
+
+    fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
         let Ok(mut st) = self.state.try_lock() else { return };
         let [gw, gh] = event.batch.size();
         st.gui_size = (gw, gh);
-        if !st.in_world || event.gui_hidden || host.mod_screen().is_some() {
+    }
+
+    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
+        if event.layer != HUD_LAYER {
+            return;
+        }
+        let Ok(mut st) = self.state.try_lock() else { return };
+        let [gw, gh] = event.draw.size();
+        st.gui_size = (gw, gh);
+        if !st.in_world || host.mod_screen().is_some() {
             return;
         }
         if host.setting_bool(setting::WORLD_MARKS).unwrap_or(true) {
-            world_marks(host, &mut st, &mut *event.batch);
+            world_marks(host, &mut st, &mut *event.draw);
         }
         if !st.mini.made {
             return;
@@ -843,9 +864,9 @@ impl Hooks for Meridian {
         let (x, y) = (gw - side - 6.0, 6.0);
         let (tw, th) = st.mini.size;
         if !circle {
-            event.batch.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
+            event.draw.fill([x - 1.0, y - 1.0, side + 2.0, side + 2.0], 0xB0000000);
         }
-        event.batch.sprite(MINI_TEX, inside([0.0, 0.0, tw as f32, th as f32]), [x, y, side, side], None);
+        event.draw.sprite(MINI_TEX, inside([0.0, 0.0, tw as f32, th as f32]), [x, y, side, side], None);
         let (cx, cy) = (x + side / 2.0, y + side / 2.0);
         let (wx, wz, yaw) = st.player;
         let per = MINI_SCALES[st.mini_step] as f32;
@@ -855,7 +876,7 @@ impl Hooks for Meridian {
             let [ox, oy] = waypoint::turn(dx, dz, heading);
             // only what lies on the minimap, clear of its edge
             if waypoint::on_minimap(ox, oy, side / 2.0, circle, 4.0).1 {
-                radar::draw(&mut *event.batch, &mark, (cx + ox, cy + oy), 7, 1.7);
+                radar::draw(&mut *event.draw, &mark, (cx + ox, cy + oy), 7, 1.7);
             }
         }
         if host.setting_bool(setting::MINI_MARKS).unwrap_or(true) {
@@ -865,11 +886,11 @@ impl Hooks for Meridian {
                 let [ox, oy] = waypoint::turn(dx, dz, heading);
                 let ([ox, oy], within) = waypoint::on_minimap(ox, oy, side / 2.0, circle, 4.0);
                 let (r, alpha) = if within { (3.6, 0xFF) } else { (3.0, 0xC0) };
-                markers::badge(&mut *event.batch, (cx + ox, cy + oy), r, &s.mark, s.foreign, alpha);
+                markers::badge(&mut *event.draw, (cx + ox, cy + oy), r, &s.mark, s.foreign, alpha);
             }
         }
         let angle = if rotate { 0.0 } else { (yaw + 180.0).to_radians() };
-        draw_pointer(&mut *event.batch, Pointer { x: cx, y: cy, angle, size: 4.5 });
+        draw_pointer(&mut *event.draw, Pointer { x: cx, y: cy, angle, size: 4.5 });
         if rotate {
             // north on the turning map: an N on its rim
             let a = (yaw + 180.0).to_radians();
@@ -877,9 +898,9 @@ impl Hooks for Meridian {
             let reach = side / 2.0 - 5.0;
             let k = if circle { reach } else { reach / dx.abs().max(dy.abs()) };
             let (nx, ny) = (cx + dx * k, cy + dy * k);
-            disc(&mut *event.batch, nx, ny, 5.0, 0xB0101114);
-            let w = event.batch.text_width("N");
-            event.batch.text("N", [nx - w / 2.0 + 0.5, ny - 3.5], 0xFFFFFFFF, false);
+            disc(&mut *event.draw, nx, ny, 5.0, 0xB0101114);
+            let w = event.draw.text_width("N");
+            event.draw.text("N", [nx - w / 2.0 + 0.5, ny - 3.5], 0xFFFFFFFF, false);
         }
     }
 
