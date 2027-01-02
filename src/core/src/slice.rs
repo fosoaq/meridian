@@ -68,6 +68,68 @@ pub fn find(top: i32, through_rock: i32, fall: i32, at: impl Fn(i32) -> Cls) -> 
     Some(Found { top: y, ground: floor, floor: Some(floor) })
 }
 
+/// Whether a block of this name is a roof over a player's head: something that shuts a place in. Foliage (leaves,
+/// vines, branches and trunks, nests), water and what light passes through are not, so the shade of a tree or a swim
+/// under the surface is not a cave. `name` is a block state as text, properties and all.
+pub fn is_roof(name: &str) -> bool {
+    let id = name.split('[').next().unwrap_or(name);
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    if id.ends_with("air") || id.is_empty() {
+        return false;
+    }
+    const SOFT: [&str; 17] = [
+        "leaves",
+        "vine",
+        "_log",
+        "_wood",
+        "_stem",
+        "hyphae",
+        "roots",
+        "hanging_moss",
+        "bamboo",
+        "cobweb",
+        "glass",
+        "bee_nest",
+        "beehive",
+        "water",
+        "bubble_column",
+        "kelp",
+        "seagrass",
+    ];
+    !(SOFT.iter().any(|s| id.contains(s)) || id == "snow" || id == "light" || id == "barrier")
+}
+
+/// Turns a flickering "is there a roof" into a steady "underground": the answer changes only after `after` ticks in
+/// a row of the other state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Settle {
+    covered: u32,
+    open: u32,
+    under: bool,
+}
+
+impl Settle {
+    /// What the last tick decided.
+    pub fn is_under(&self) -> bool {
+        self.under
+    }
+
+    /// One tick: whether the player is under a roof now. Returns whether the map should be a slice.
+    pub fn step(&mut self, covered: bool, after: u32) -> bool {
+        if covered {
+            (self.covered, self.open) = (self.covered + 1, 0);
+        } else {
+            (self.open, self.covered) = (self.open + 1, 0);
+        }
+        if self.covered >= after {
+            self.under = true;
+        } else if self.open >= after {
+            self.under = false;
+        }
+        self.under
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +193,58 @@ mod tests {
         }
         assert_eq!(band_top(71), 75);
         assert!(band_holds(75, 66) && !band_holds(75, 75) && !band_holds(75, 65));
+    }
+
+    #[test]
+    fn foliage_and_water_are_no_roof() {
+        for n in [
+            "minecraft:oak_leaves[distance=3,persistent=false,waterlogged=false]",
+            "minecraft:cherry_leaves",
+            "minecraft:jungle_log[axis=y]",
+            "minecraft:dark_oak_wood",
+            "minecraft:vine[north=true]",
+            "minecraft:water[level=0]",
+            "minecraft:air",
+            "minecraft:cave_air",
+            "minecraft:glass",
+            "minecraft:snow[layers=2]",
+            "minecraft:bee_nest[facing=north]",
+            "minecraft:mangrove_roots",
+        ] {
+            assert!(!is_roof(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn rock_and_planks_are_a_roof() {
+        for n in [
+            "minecraft:stone",
+            "minecraft:deepslate",
+            "minecraft:dirt",
+            "minecraft:oak_planks",
+            "minecraft:bedrock",
+            "minecraft:oak_slab[type=top]",
+            "minecraft:snow_block",
+            "minecraft:ice",
+        ] {
+            assert!(is_roof(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_layer_changes_only_after_a_steady_spell() {
+        let mut s = Settle::default();
+        // the shade of a tree never counts
+        assert!((0..200).all(|_| !s.step(false, 20)));
+        // a short dip under a roof does not flip it
+        assert!((0..19).all(|_| !s.step(true, 20)));
+        assert!(!s.step(false, 20));
+        assert!((0..19).all(|_| !s.step(true, 20)));
+        assert!(s.step(true, 20));
+        // and a short step into the open does not flip it back
+        assert!((0..19).all(|_| s.step(false, 20)));
+        assert!(s.step(true, 20));
+        assert!((0..19).all(|_| s.step(false, 20)));
+        assert!(!s.step(false, 20));
     }
 }

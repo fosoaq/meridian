@@ -1,13 +1,16 @@
 //! Which layer of the world the map shows: the surface, or a slice of the place the player is in. A place with a
 //! bedrock ceiling (the Nether) is always a slice; elsewhere the map turns to a slice once the player has been
-//! without sight of the sky for a second, and back once the sky has been in sight for a second.
+//! under a roof (rock, planks: not leaves, not water) for a second, and back once it has been out from under it for a
+//! second.
 
 use std::collections::HashMap;
 
-use meridian_core::slice::{band_holds, band_top};
+use meridian_core::slice::{Settle, band_holds, band_top};
 use mod_api::ClientHost;
 
-/// Ticks the sky must be out of sight, or in it, before the layer changes.
+use crate::cave;
+
+/// Ticks a player must be under a roof, or out from under it, before the layer changes.
 const SETTLE: u32 = 20;
 
 #[derive(Default)]
@@ -15,9 +18,7 @@ pub struct Layers {
     /// By dimension: whether it has a ceiling, and whether the sky lights it.
     facts: HashMap<String, (bool, bool)>,
     dimension: String,
-    dark: u32,
-    light: u32,
-    underground: bool,
+    settle: Settle,
     band: Option<i32>,
 }
 
@@ -41,18 +42,15 @@ impl Layers {
             true
         } else if sky {
             let at = [eye[0].floor() as i32, head, eye[2].floor() as i32];
-            let seen = host.level(dimension).and_then(|l| l.can_see_sky(host, at)).unwrap_or(true);
-            if seen {
-                (self.light, self.dark) = (self.light + 1, 0);
-            } else {
-                (self.dark, self.light) = (self.dark + 1, 0);
+            let level = host.level(dimension);
+            let seen = level.and_then(|l| l.can_see_sky(host, at)).unwrap_or(true);
+            // the sky out of sight is not enough: a tree's leaves hide it too. Underground is a roof that shuts
+            // the place in, and what is unknown changes nothing
+            let covered = if seen { Some(false) } else { level.and_then(|l| cave::roofed(host, l, at)) };
+            match covered {
+                Some(covered) => self.settle.step(covered, SETTLE),
+                None => self.settle.is_under(),
             }
-            if self.dark >= SETTLE {
-                self.underground = true;
-            } else if self.light >= SETTLE {
-                self.underground = false;
-            }
-            self.underground
         } else {
             false
         };
