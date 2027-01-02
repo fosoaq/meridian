@@ -34,12 +34,12 @@ impl Filter {
     }
 }
 
-/// What an entity of type `id` is, or `None` for one the radar leaves out. `enemy` and `living` are the game's own
-/// answers for it.
+/// What an entity of type `id` is, or `None` for one the radar leaves out. `enemy` and `living` (a type that has
+/// health: not a boat, an item or an arrow) are the game's own answers for its type.
 pub fn classify(id: &str, enemy: bool, living: bool) -> Option<Kind> {
     match id {
         "minecraft:player" => Some(Kind::Player),
-        // living to the game, furniture to a player
+        // furniture to a player, whatever the game makes of them
         "minecraft:armor_stand" | "minecraft:mannequin" => None,
         _ if enemy => Some(Kind::Hostile),
         _ if living => Some(Kind::Friendly),

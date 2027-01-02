@@ -66,7 +66,9 @@ impl Radar {
             let Some(key) = entity.kind(host) else { continue };
             let id = key.id(host);
             let enemy = host.entity_type_is_enemy(&id);
-            let Some(kind) = radar::classify(&id, enemy, host.living(entity).is_some()) else { continue };
+            // asked of the type: on a client only the player itself is a living entity to `host.living`
+            let living = host.entity_type_default_attribute(&id, "minecraft:max_health").is_some();
+            let Some(kind) = radar::classify(&id, enemy, living) else { continue };
             if !filter.wants(kind) {
                 continue;
             }
