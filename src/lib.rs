@@ -14,6 +14,7 @@ mod marks;
 mod palette;
 mod panel;
 mod perf;
+mod radar;
 mod save;
 mod scan;
 mod tiles;
@@ -22,6 +23,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use meridian_core::command::Command;
+use meridian_core::radar::Filter;
 use meridian_core::tiles::{self as grid, TILE, TileKey};
 use meridian_core::waypoint::{self, Waypoint};
 use meridian_core::{Camera, MapStore, Options, Pointer, Shape, View, color, mini_side, render};
@@ -83,6 +85,9 @@ mod setting {
     pub const MINI_MARKS: &str = "marks_mini";
     pub const WORLD_MARKS: &str = "marks_world";
     pub const BEAMS: &str = "marks_beams";
+    pub const RADAR_PLAYERS: &str = "radar_players";
+    pub const RADAR_HOSTILE: &str = "radar_hostile";
+    pub const RADAR_FRIENDLY: &str = "radar_friendly";
 }
 
 /// A waypoint window to open the next time the map is drawn (it is built to the screen's size).
@@ -182,6 +187,7 @@ struct State {
     panel: Panel,
     /// Whether the player was alive on the last tick, to notice a death.
     alive: bool,
+    radar: radar::Radar,
 }
 
 impl Default for State {
@@ -223,6 +229,7 @@ impl Default for State {
             want: None,
             panel: Panel::default(),
             alive: false,
+            radar: radar::Radar::default(),
         }
     }
 }
@@ -397,6 +404,7 @@ impl State {
         self.editor = None;
         self.want = None;
         self.alive = false;
+        self.radar.clear();
         if !self.tiles.is_empty() {
             self.tiles.clear(host);
         }
@@ -589,6 +597,9 @@ impl Hooks for Meridian {
             mod_api::SettingSpec::toggle(setting::MINI_MARKS, "meridian.settings.marks_mini", true),
             mod_api::SettingSpec::toggle(setting::WORLD_MARKS, "meridian.settings.marks_world", true),
             mod_api::SettingSpec::toggle(setting::BEAMS, "meridian.settings.marks_beams", true),
+            mod_api::SettingSpec::toggle(setting::RADAR_PLAYERS, "meridian.settings.radar_players", true),
+            mod_api::SettingSpec::toggle(setting::RADAR_HOSTILE, "meridian.settings.radar_hostile", true),
+            mod_api::SettingSpec::toggle(setting::RADAR_FRIENDLY, "meridian.settings.radar_friendly", true),
         ];
         for setting in settings {
             let _ = registrar.register_setting(setting);
@@ -642,6 +653,14 @@ impl Hooks for Meridian {
         }
         st.watch_death(host);
         st.marks.save();
+        let on = |id| host.setting_bool(id).unwrap_or(true);
+        let filter = Filter {
+            players: on(setting::RADAR_PLAYERS),
+            hostile: on(setting::RADAR_HOSTILE),
+            friendly: on(setting::RADAR_FRIENDLY),
+        };
+        let (eye, dimension) = (st.eye, st.dimension.clone());
+        st.radar.read(&*host, &dimension, filter, eye);
         let mut zoom = 0i32;
         while host.consume_click(ID, KEY_ZOOM_IN) {
             zoom += 1;
@@ -829,10 +848,18 @@ impl Hooks for Meridian {
         event.batch.sprite(MINI_TEX, inside([0.0, 0.0, tw as f32, th as f32]), [x, y, side, side], None);
         let (cx, cy) = (x + side / 2.0, y + side / 2.0);
         let (wx, wz, yaw) = st.player;
+        let per = MINI_SCALES[st.mini_step] as f32;
+        let heading = if rotate { -(yaw + 180.0).to_radians() } else { 0.0 };
+        for mark in st.radar.marks(st.eye[1]) {
+            let (dx, dz) = ((mark.at[0] - wx) as f32 * per, (mark.at[2] - wz) as f32 * per);
+            let [ox, oy] = waypoint::turn(dx, dz, heading);
+            // only what lies on the minimap, clear of its edge
+            if waypoint::on_minimap(ox, oy, side / 2.0, circle, 4.0).1 {
+                radar::draw(&mut *event.batch, &mark, (cx + ox, cy + oy), 7, 1.7);
+            }
+        }
         if host.setting_bool(setting::MINI_MARKS).unwrap_or(true) {
             let dimension = st.dimension.clone();
-            let per = MINI_SCALES[st.mini_step] as f32;
-            let heading = if rotate { -(yaw + 180.0).to_radians() } else { 0.0 };
             for s in st.marks.shown(&dimension) {
                 let (dx, dz) = ((s.mark.x as f64 + 0.5 - wx) as f32 * per, (s.mark.z as f64 + 0.5 - wz) as f32 * per);
                 let [ox, oy] = waypoint::turn(dx, dz, heading);
@@ -874,6 +901,7 @@ impl Hooks for Meridian {
                 event.draw.sprite(&st.tiles.name(parent), inside(part), frame.rect(key), None);
             }
         }
+        draw_radar(&st, &mut *event.draw, &frame);
         let (px, pz, yaw) = st.player;
         let (ax, ay) = frame.to_screen(px, pz);
         let angle = (yaw + 180.0).to_radians();
@@ -1207,6 +1235,19 @@ fn run_command(st: &mut State, host: &dyn ClientHost, command: Command) -> Vec<S
         st.marks.changed(&dimension);
     }
     lines
+}
+
+/// The players and mobs on the big map, each player with its name.
+fn draw_radar(st: &State, draw: &mut dyn DrawContext, frame: &MapFrame) {
+    for mark in st.radar.marks(st.eye[1]) {
+        let (x, y) = frame.to_screen(mark.at[0], mark.at[2]);
+        if x < -40.0 || y < -40.0 || x > frame.w + 40.0 || y > frame.h + 40.0 {
+            continue;
+        }
+        let at = (x as f32, y as f32);
+        radar::draw(draw, &mark, at, 10, 2.4);
+        radar::name(draw, &mark, at, 10);
+    }
 }
 
 /// The waypoints on the big map: a badge for each, and a name tag when zoomed in.

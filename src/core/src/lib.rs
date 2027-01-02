@@ -11,6 +11,7 @@ pub mod light;
 pub mod marker;
 pub mod nbt;
 pub mod persist;
+pub mod radar;
 pub mod render;
 pub mod slice;
 pub mod store;
