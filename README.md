@@ -14,6 +14,10 @@ It is written from scratch and uses only the public mod API.
   game tints it. A low sun in the north-north-west and a bluish sky light the relief, so every rise of the land draws
   a line. Water lies over its floor like tinted glass: clear in the shallows, where sand and seagrass show, deep blue
   far down. Flowers, snow, fallen leaves and kelp show; short grass, torches and glass are looked through.
+- **Radar.** The players and mobs round you, on both maps. A player is its face, from its skin; enemies are red dots,
+  animals, villagers and golems green ones. One far above or below you is drawn faded. The world map names the
+  players. Each of the three kinds has its own switch in the mod's settings. The radar knows only what the server
+  sends your game: nothing beyond the distance it tracks entities at.
 - **Caves and the Nether.** In the Nether, and after a second out of sight of the sky anywhere else, the map turns to
   a slice of the place you are in: the rooms and tunnels at your height (rock over them is looked through, a lava sea
   or a lake shows its colour), with the solid rock round them left dark. It goes back to the surface once the sky is
